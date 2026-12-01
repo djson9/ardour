@@ -91,6 +91,7 @@
 #include "ardour/midiport_manager.h"
 #include "ardour/scene_changer.h"
 #include "ardour/midi_patch_manager.h"
+#include "ardour/midi_playlist.h"
 #include "ardour/midi_track.h"
 #include "ardour/midi_ui.h"
 #include "ardour/mixer_scene.h"
@@ -6525,6 +6526,17 @@ Session::write_one_track (Track& track, samplepos_t start, samplepos_t end,
 
 	if ((playlist = track.playlist()) == 0) {
 		goto out;
+	}
+
+	if (MidiTrack* mt = dynamic_cast<MidiTrack*> (&track)) {
+		/* MidiTrack::export_stuff () reads the playlist's rendered events.
+		 * The disk reader re-renders them asynchronously (butler) after an
+		 * edit or a change of playlist, so they may not include the latest
+		 * regions yet. Render now, as the disk reader would. */
+		std::shared_ptr<MidiPlaylist> mpl = std::dynamic_pointer_cast<MidiPlaylist> (playlist);
+		if (mpl) {
+			mpl->render (&mt->playback_filter ());
+		}
 	}
 
 	if (source_name.length() > 0) {
