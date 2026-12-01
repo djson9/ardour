@@ -195,6 +195,10 @@ public:
 	/* State */
 	bool save_state (RAMStream& stream);
 	bool load_state (RAMStream& stream);
+	/* Call with process_lock () held after a state chunk was loaded */
+	void state_restored ();
+	/* The value the plugin reports, for saving with its state */
+	float parameter_for_state (uint32_t p) const;
 
 	Vst::ProcessContext& context ()
 	{
@@ -273,6 +277,7 @@ private:
 	void block_notifications ();
 	void resume_notifications ();
 	void send_processors_changed (ARDOUR::RouteProcessorChange const&);
+	void notify_processors_changed (ARDOUR::RouteProcessorChange const&);
 
 	void forward_signal (Presonus::IContextInfoHandler2*, FIDString) const;
 
@@ -300,6 +305,7 @@ private:
 	/* state */
 	bool    _is_loading_state;
 	bool    _is_processing;
+	bool    _in_process;
 	int32_t _block_size;
 	bool    _process_offline;
 

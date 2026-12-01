@@ -565,7 +565,7 @@ VST3Plugin::add_state (XMLNode* root) const
 		}
 		child = new XMLNode ("Port");
 		child->set_property ("id", (uint32_t)_plug->index_to_id (i));
-		child->set_property ("value", _plug->get_parameter (i));
+		child->set_property ("value", _plug->parameter_for_state (i));
 		root->add_child_nocopy (*child);
 	}
 
@@ -643,6 +643,7 @@ VST3Plugin::set_state (const XMLNode& node, int version)
 	}
 
 	XMLNode* chunk;
+	bool     chunk_loaded = false;
 	if ((chunk = find_named_node (node, X_("chunk"))) != 0) {
 		for (iter = chunk->children ().begin (); iter != chunk->children ().end (); ++iter) {
 			if ((*iter)->is_content ()) {
@@ -651,7 +652,29 @@ VST3Plugin::set_state (const XMLNode& node, int version)
 				RAMStream stream (_data, size);
 				if (!_plug->load_state (stream)) {
 					error << string_compose (_("VST3<%1>: failed to load chunk-data"), name ()) << endmsg;
+				} else {
+					chunk_loaded = true;
 				}
+			}
+		}
+	}
+
+	if (chunk_loaded) {
+		/* The chunk is the plugin's complete state. Parameter changes queued
+		 * before it was loaded (the Port values above, controllable values,
+		 * or values the plugin itself reported while it was activated with
+		 * its previous state) are older and must not be applied over it.
+		 */
+		{
+			PBD::Mutex::Lock pl (_plug->process_lock ());
+			PV pv;
+			while (_parameter_queue.read (&pv, 1)) { }
+			_plug->state_restored ();
+		}
+		/* Show the restored values in the controls, without sending them back. */
+		for (uint32_t i = 0; i < parameter_count (); ++i) {
+			if (parameter_is_input (i)) {
+				ParameterChangedExternally (i, get_parameter (i)); /* EMIT SIGNAL */
 			}
 		}
 	}
@@ -1181,6 +1204,7 @@ VST3PI::VST3PI (std::shared_ptr<ARDOUR::VST3PluginModule> m, std::string unique_
 	, _view (0)
 	, _is_loading_state (false)
 	, _is_processing (false)
+	, _in_process (false)
 	, _block_size (0)
 	, _process_offline (false)
 	, _port_id_bypass (UINT32_MAX)
@@ -1710,7 +1734,7 @@ VST3PI::restartComponent (int32 flags)
 				}
 			}
 		}
-		send_processors_changed (RouteProcessorChange (RouteProcessorChange::PortNameChange, false)); /* EMIT SIGNAL */
+		notify_processors_changed (RouteProcessorChange (RouteProcessorChange::PortNameChange, false));
 	}
 	if (flags & Vst::kParamTitlesChanged) {
 		/* titles or default values or flags have changed */
@@ -1732,7 +1756,7 @@ VST3PI::restartComponent (int32 flags)
 				p.normal = pi.defaultNormalizedValue;
 			}
 		}
-		send_processors_changed (RouteProcessorChange (RouteProcessorChange::ParameterNameChange, false)); /* EMIT SIGNAL */
+		notify_processors_changed (RouteProcessorChange (RouteProcessorChange::ParameterNameChange, false));
 	}
 	if (flags & Vst::kIoChanged) {
 		warning << "VST3: Vst::kIoChanged (not implemented)" << endmsg;
@@ -2546,6 +2570,7 @@ VST3PI::enable_io (std::vector<bool> const& ins, std::vector<bool> const& outs, 
 void
 VST3PI::process (float** ins, float** outs, uint32_t n_samples)
 {
+	PBD::Unwinder<bool> uw (_in_process, true);
 	Vst::AudioBusBuffers* inputs  = _n_bus_in > 0 ? &_busbuf_in[0] : NULL;
 	Vst::AudioBusBuffers* outputs = _n_bus_out > 0 ? &_busbuf_out[0] : NULL;
 
@@ -2822,6 +2847,25 @@ VST3PI::load_state (RAMStream& stream)
 		update_shadow_data ();
 	}
 	return rv;
+}
+
+void
+VST3PI::state_restored ()
+{
+	_input_param_changes.clear ();
+	std::map<uint32_t, Vst::ParamID>::const_iterator i;
+	for (i = _ctrl_index_id.begin (); i != _ctrl_index_id.end (); ++i) {
+		_shadow_data[i->first] = _controller->getParamNormalized (i->second);
+		_update_ctrl[i->first] = false;
+	}
+}
+
+float
+VST3PI::parameter_for_state (uint32_t p) const
+{
+	get_parameter (p); /* pass any pending host edit on to the controller first */
+	Vst::ParamID id = index_to_id (p);
+	return _controller->normalizedParamToPlain (id, _controller->getParamNormalized (id));
 }
 
 bool
@@ -3500,6 +3544,20 @@ VST3PI::resume_notifications ()
 	if (_rpc_queue.type != RouteProcessorChange::NoProcessorChange) {
 		OnProcessorChange (rpc);
 	}
+}
+
+void
+VST3PI::notify_processors_changed (RouteProcessorChange const& rpc)
+{
+	/* Plugins may report title changes from process (). A bounce runs process
+	 * in the GUI thread while holding locks that GUI handlers of this signal
+	 * take, so emit it later from the butler, as for latency changes. */
+	Stripable* s = dynamic_cast<Stripable*> (_owner);
+	if (_in_process && s) {
+		s->session ().butler ()->delegate ([this, rpc]() { send_processors_changed (rpc); });
+		return;
+	}
+	send_processors_changed (rpc); /* EMIT SIGNAL */
 }
 
 void
