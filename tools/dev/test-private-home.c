@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <semaphore.h>
 
-extern const char *g_get_home_dir (void);
+extern const char *g_get_home_dir (void) __attribute__((weak_import)); /* absent from helpers like ardour-exec-wrapper */
 static const char *private_home (void)
 {
  const char *path = getenv ("ARDOUR_PROBE_HOME");
