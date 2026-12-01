@@ -1000,6 +1000,10 @@ RouteTimeAxisView::build_display_menu ()
 
 		items.push_back (MenuElem (_("Outputs..."), sigc::mem_fun (*this, &RouteUI::edit_output_configuration)));
 
+		if (is_track ()) {
+			items.push_back (MenuElem (_("Add to Sample Browser"), [this] { if (auto e = dynamic_cast<Editor*> (&PublicEditor::instance())) { e->add_track_to_sample_browser (_route); } }));
+		}
+
 		items.push_back (SeparatorElem());
 
 		build_size_menu ();

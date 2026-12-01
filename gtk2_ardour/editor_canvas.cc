@@ -66,6 +66,7 @@
 #include "mouse_cursors.h"
 #include "note_base.h"
 #include "region_peak_cursor.h"
+#include "sample_browser.h"
 #include "ui_config.h"
 #include "verbose_cursor.h"
 
@@ -291,10 +292,18 @@ Editor::initialize_canvas ()
 	target_table.push_back (TargetEntry ("x-ardour/region.pbdids", TARGET_SAME_APP));
 	target_table.push_back (TargetEntry ("text/uri-list"));
 	target_table.push_back (TargetEntry ("text/plain"));
+#ifdef __APPLE__
+	/* Quartz maps only NSStringPboardType (public.utf8-plain-text) to a
+	 * text target, and calls it UTF8_STRING; "text/plain" never matches.
+	 * Used by browser drags that carry a sample-browser URL as plain text.
+	 */
+	target_table.push_back (TargetEntry ("UTF8_STRING"));
+#endif
 	target_table.push_back (TargetEntry ("application/x-rootwin-drop"));
 
 	_track_canvas->drag_dest_set (target_table);
 	_track_canvas->signal_drag_data_received().connect (sigc::mem_fun(*this, &Editor::track_canvas_drag_data_received));
+	setup_sample_browser_hook ();
 	_track_canvas_viewport->signal_size_allocate().connect (sigc::mem_fun(*this, &Editor::track_canvas_viewport_allocate));
 	maybe_enable_cross_cursor ();
 
@@ -566,7 +575,36 @@ Editor::drop_paths (const RefPtr<Gdk::DragContext>& context,
 	GdkEvent ev;
 	double cy;
 
-	if (_session && convert_drop_to_paths (paths, data)) {
+	{
+		/* diagnostics for external drops (visible via ui_get_logs) */
+		string payload = data.get_data_as_string ();
+		if (payload.size () > 512) {
+			payload = payload.substr (0, 512) + "...";
+		}
+		boost::replace_all (payload, "\r", "\\r");
+		boost::replace_all (payload, "\n", "\\n");
+		string const line = string_compose ("Editor drop: target '%1' actions %2 payload '%3'",
+		                                    data.get_target (), (int) context->get_actions (), payload);
+		PBD::info << line << endmsg;
+		std::cerr << line << std::endl;
+	}
+
+	vector<string> const sample_browser_urls = _session ? SampleBrowser::drop_urls (data) : vector<string> ();
+
+	if (!sample_browser_urls.empty ()) {
+
+		ev.type = GDK_BUTTON_RELEASE;
+		ev.button.x = x;
+		ev.button.y = y;
+
+		timepos_t when (window_event_sample (&ev, 0, &cy));
+		snap_to (when);
+
+		bool copy = ((context->get_actions() & (Gdk::ACTION_COPY | Gdk::ACTION_LINK | Gdk::ACTION_MOVE)) == Gdk::ACTION_COPY);
+		/* fetch + import outside the DnD callback (see below) */
+		Glib::signal_idle().connect (sigc::bind (sigc::mem_fun (*this, &Editor::idle_sample_browser_drop), sample_browser_urls, when, cy, copy));
+
+	} else if (_session && convert_drop_to_paths (paths, data)) {
 
 		/* D-n-D coordinates are window-relative, so convert to canvas coordinates */
 

@@ -8174,6 +8174,24 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 			    root.get<std::string> ("params.arguments.window", ""));
 			return jsonrpc_result (id, "{\"content\":[{\"type\":\"text\",\"text\":" + std::string ("\"") + json_escape (result) + "\"}],\"structuredContent\":" + result + "}");
 		}
+		if (tool_name == "sample_browser_import" || tool_name == "sample_browser_capture") {
+			std::ostringstream arguments;
+			const boost::property_tree::ptree no_arguments;
+			boost::property_tree::write_json (arguments, root.get_child ("params.arguments", no_arguments), false);
+			const std::string result = mcp_ui_call (_event_loop, tool_name, arguments.str (), "", "", "");
+			/* Report failures as MCP tool errors whose text is the message, so
+			 * clients (the sample browser) can show it. jsonrpc_result() would
+			 * replace the text and drop isError, so build this reply directly. */
+			try {
+				std::istringstream          in (result);
+				boost::property_tree::ptree reply;
+				boost::property_tree::read_json (in, reply);
+				if (boost::optional<std::string> e = reply.get_optional<std::string> ("error")) {
+					return std::string ("{\"jsonrpc\":\"2.0\",\"id\":") + id + ",\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"" + json_escape (*e) + "\"}],\"structuredContent\":" + result + "}}";
+				}
+			} catch (...) { }
+			return jsonrpc_result (id, "{\"content\":[{\"type\":\"text\",\"text\":\"" + json_escape (result) + "\"}],\"structuredContent\":" + result + "}");
+		}
 		if (tool_name == "hello_world") {
 			std::string caller = root.get<std::string> ("params.arguments.name", "");
 			std::string text   = "Hello from Ardour";

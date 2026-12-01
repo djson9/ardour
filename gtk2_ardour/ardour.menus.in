@@ -1020,6 +1020,7 @@
       <menuitem action='region-fill-track'/>
     </menu>
     <menuitem action='export-region'/>
+    <menuitem action='add-region-to-sample-browser'/>
     <menuitem action='bounce-regions-unprocessed'/>
 #ifndef MIXBUS
     <menuitem action='bounce-regions-processed'/>

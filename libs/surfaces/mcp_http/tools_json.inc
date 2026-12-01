@@ -3764,6 +3764,37 @@ R"mcp(
       }
     },
     {
+      "name": "sample_browser_import",
+      "description": "Import a sample-browser item through the same code path as dropping its URL on the editor canvas (GUI thread). Give either url (http://127.0.0.1:8791/drop/<id> or /drop/<id>/<cid>; only the configured loopback base is fetched) or explicit absolute file lists. Defaults: playhead position and the first selected track; track \"\" puts every file on a new track. Audio goes to an audio destination track, otherwise a new audio track; MIDI goes to a MIDI destination track, else the selected or first MIDI track, else a new MIDI track with the default instrument. Additional files of a type get new tracks. All files start at one position in one undo step. Presets: each .ardourtrack track template (side files in <file>.d/) creates a new MIDI track named after the item, and MIDI files are paired with those tracks in order; other preset types are reported under skipped. Sending a file again reuses existing audio sources and imports MIDI as a new independent copy, without dialogs. Waits up to 60 s and returns the placements.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "audio": { "type": "array", "items": { "type": "string" } },
+          "midi": { "type": "array", "items": { "type": "string" } },
+          "presets": { "type": "array", "items": { "type": "string" } },
+          "position_samples": { "type": "integer", "minimum": 0 },
+          "track": { "type": "string", "description": "Route id or exact name; empty string for new tracks; omit for the selected track." }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "sample_browser_capture",
+      "description": "Add to Sample Browser: render a track (or one region) as heard to <captureDir>/<name>-<timestamp>/<name>.wav, plus <name>.mid and <name>.ardourtrack for MIDI tracks, then POST it to the sample browser (<base>/api/items). Same code as the region/track context-menu actions. Range: region_id's extent; else start_samples/end_samples; else time selection, loop range, or the track's region extent. track is a route id or exact name (default: first selected track). MIDI renders include a 0.5 s tail. Transport must be stopped.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "track": { "type": "string" },
+          "region_id": { "type": "string" },
+          "start_samples": { "type": "integer", "minimum": 0 },
+          "end_samples": { "type": "integer", "minimum": 1 },
+          "name": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "ui_canvas_pointer",
       "description": "Send one pointer event to the named visible Ardour canvas through its normal GTK handler. Coordinates are canvas-local pixels. For a drag send move, press, move(s) with buttonDown=true, then release. Shift requests the normal Shift modifier. Inspect canvas dimensions via ui_get_state. TrackHeader: followed by an exact track name addresses that visible header; primary is Command on macOS. doublePress emits the second press of a double-click.",
       "inputSchema": {

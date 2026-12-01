@@ -943,7 +943,7 @@ ARDOUR_UI_UTILS::convert_drop_to_paths (vector<string>& paths, const SelectionDa
 		/* This is seriously fucked up. Nautilus doesn't say that its URI lists
 		 * are actually URI lists. So do it by hand.
 		 */
-		if (data.get_target () != "text/plain") {
+		if (data.get_target () != "text/plain" && data.get_target () != "UTF8_STRING") {
 			return false;
 		}
 

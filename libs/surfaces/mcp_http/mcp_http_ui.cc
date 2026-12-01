@@ -117,8 +117,20 @@ struct Reply {
 	std::condition_variable cv;
 	bool done = false;
 	bool cancelled = false;
+	bool started = false;
 	std::string json;
 };
+/* The editor publishes its sample-browser import entry point on its canvas
+ * (gtk2_ardour/editor_sample_browser.cc). */
+typedef std::function<std::string (std::string const& tool, std::string const& arguments)> SampleBrowserImport;
+SampleBrowserImport* sample_browser_import (Gtk::Widget* widget) {
+ if (!widget) return nullptr;
+ if (auto* hook = static_cast<SampleBrowserImport*> (widget->get_data ("ardour-sample-browser-import"))) return hook;
+ if (auto* container = dynamic_cast<Gtk::Container*> (widget)) for (auto* child : container->get_children ()) {
+  if (auto* found = sample_browser_import (child)) return found;
+ }
+ return nullptr;
+}
 }
 
 std::string
@@ -131,6 +143,34 @@ ArdourSurface::mcp_ui_call (PBD::EventLoop* loop, std::string const& tool,
 	bool queued = loop->call_slot (MISSING_INVALIDATOR, [reply, tool, action_name, group, key_name, window_name] {
 		std::lock_guard<std::mutex> lock (reply->mutex);
 		if (reply->cancelled) return;
+		if (tool == "sample_browser_import" || tool == "sample_browser_capture") {
+			SampleBrowserImport* hook = nullptr;
+			for (Gtk::Window* w : Gtk::Window::list_toplevels ()) {
+				if ((hook = sample_browser_import (w))) break;
+			}
+			if (!hook) {
+				reply->json = "{\"error\":\"Editor unavailable\"}";
+				reply->done = true;
+				reply->cv.notify_one ();
+				return;
+			}
+			/* Import runs nested GTK loops (progress, dialogs); leave the
+			 * control-surface event source first, as for ui_activate_action. */
+			const std::string arguments = action_name;
+			Glib::signal_idle().connect_once ([reply, hook, tool, arguments] {
+				{
+					std::lock_guard<std::mutex> lock (reply->mutex);
+					if (reply->cancelled) return;
+					reply->started = true;
+				}
+				std::string json = (*hook) (tool, arguments);
+				std::lock_guard<std::mutex> lock (reply->mutex);
+				reply->json = json;
+				reply->done = true;
+				reply->cv.notify_one ();
+			});
+			return;
+		}
 		using namespace Gtkmm2ext;
 		std::ostringstream out;
 		auto action = action_name.empty () ? Glib::RefPtr<Gtk::Action> () : ActionManager::get_action (action_name, false);
@@ -341,11 +381,11 @@ ArdourSurface::mcp_ui_call (PBD::EventLoop* loop, std::string const& tool,
 		reply->cv.notify_one ();
 	});
 	if (!queued) return "{\"error\":\"Could not queue UI request\"}";
-	if (tool != "ui/get_state" && tool != "ui/get_logs" && tool != "ui/set_warp_control" && tool != "ui/canvas_pointer") return "{\"queued\":true}";
+	if (tool != "ui/get_state" && tool != "ui/get_logs" && tool != "ui/set_warp_control" && tool != "ui/canvas_pointer" && tool != "sample_browser_import" && tool != "sample_browser_capture") return "{\"queued\":true}";
 	std::unique_lock<std::mutex> lock (reply->mutex);
-	if (!reply->cv.wait_for (lock, std::chrono::seconds (2), [&] { return reply->done; })) {
+	if (!reply->cv.wait_for (lock, std::chrono::seconds (tool.compare (0, 15, "sample_browser_") == 0 ? 60 : 2), [&] { return reply->done; })) {
 		reply->cancelled = true;
-		return "{\"error\":\"UI request timed out\"}";
+		return reply->started ? "{\"error\":\"Still running after 60 s; inspect the session and Log\"}" : "{\"error\":\"UI request timed out\"}";
 	}
 	return reply->json;
 }

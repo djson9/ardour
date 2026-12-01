@@ -164,6 +164,11 @@ Editor::check_whether_and_how_to_import(string path, bool all_or_nothing)
 	bool already_exists = false;
 	uint32_t existing;
 
+	if (_import_without_asking) {
+		/* sample-browser imports: always import as a new, independent source */
+		return 1;
+	}
+
 	if ((existing = _session->count_sources_by_origin (path)) > 0) {
 		already_exists = true;
 	}
@@ -939,6 +944,11 @@ Editor::add_sources (vector<string>            paths,
 		output_chan = (_session->master_out() ? _session->master_out()->n_inputs().n_audio() : input_chan);
 	} else {
 		output_chan = input_chan;
+	}
+
+	if (_import_capture) {
+		/* sample-browser imports place these regions themselves */
+		_import_capture->insert (_import_capture->end (), regions.begin (), regions.end ());
 	}
 
 	int n = 0;

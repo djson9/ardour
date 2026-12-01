@@ -409,6 +409,7 @@ Editor::register_actions ()
 
 	reg_sens (editor_actions, "export-audio", _("Export Audio"), sigc::mem_fun(*this, &Editor::export_audio));
 	reg_sens (editor_actions, "export-range", _("Export Range"), sigc::mem_fun(*this, &Editor::export_range));
+	reg_sens (editor_actions, "add-track-to-sample-browser", _("Add Selected Tracks to Sample Browser"), sigc::mem_fun(*this, &Editor::add_tracks_to_sample_browser));
 
 	act = reg_sens (editor_actions, "editor-separate", _("Separate"), sigc::mem_fun(*this, &Editor::separate_region_from_selection));
 	ActionManager::mouse_edit_point_requires_canvas_actions.push_back (act);
@@ -1438,6 +1439,7 @@ Editor::register_region_actions ()
 
 	/* Export the first selected region */
 	register_region_action (_region_actions, RegionActionTarget (SelectedRegions), "export-region", _("Export..."), sigc::mem_fun (*this, &Editor::export_region));
+	register_region_action (_region_actions, RegionActionTarget (SelectedRegions|EnteredRegions), "add-region-to-sample-browser", _("Add to Sample Browser"), sigc::mem_fun (*this, &Editor::add_regions_to_sample_browser));
 
 	/* Separate under selected regions: XXX not sure what this does */
 	register_region_action (_region_actions, RegionActionTarget (SelectedRegions|EnteredRegions), "separate-under-region", _("Separate Under"), sigc::mem_fun (*this, &Editor::separate_under_selected_regions));

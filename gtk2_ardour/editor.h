@@ -34,6 +34,7 @@
 #pragma once
 
 #include <cmath>
+#include <functional>
 #include <list>
 #include <map>
 #include <set>
@@ -158,6 +159,8 @@ struct ClipWarpSettings;
 class TimeSelection;
 class RegionLayeringOrderEditor;
 class VerboseCursor;
+
+namespace SampleBrowser { struct Item; }
 
 class Editor : public PublicEditor, public PBD::ScopedConnectionList
 {
@@ -1284,6 +1287,26 @@ private:
 
 	bool  idle_drop_paths  (std::vector<std::string> paths, Temporal::timepos_t sample, double ypos, bool copy);
 	void  drop_paths_part_two  (const std::vector<std::string>& paths, Temporal::timepos_t const & sample, double ypos, bool copy, bool transient);
+
+	/* sample-browser drops and the MCP sample_browser_import tool (editor_sample_browser.cc) */
+	bool idle_sample_browser_drop (std::vector<std::string> urls, Temporal::timepos_t pos, double ypos, bool copy);
+	std::string sample_browser_import (SampleBrowser::Item const&, Temporal::timepos_t const& pos, RouteTimeAxisView* destination, bool copy, bool force_new_tracks = false);
+	std::string sample_browser_request (std::string const& arguments_json);
+	void setup_sample_browser_hook ();
+	std::shared_ptr<ARDOUR::Region> sample_browser_reuse_audio (std::string const& path);
+	std::shared_ptr<ARDOUR::MidiTrack> sample_browser_track_from_template (std::string const& path, std::string const& name, std::string& error);
+	std::string sample_browser_capture (std::shared_ptr<ARDOUR::Track>, std::shared_ptr<ARDOUR::Region>, samplepos_t start, samplepos_t end, std::string name);
+	std::string sample_browser_capture_request (std::string const& arguments_json);
+	void add_regions_to_sample_browser ();
+	void add_tracks_to_sample_browser ();
+	std::function<std::string (std::string const&, std::string const&)> _sample_browser_hook;
+	std::vector<std::shared_ptr<ARDOUR::Region> >* _import_capture;
+	bool _import_without_asking;
+	bool _sample_browser_busy;
+
+public:
+	void add_track_to_sample_browser (std::shared_ptr<ARDOUR::Route>);
+private:
 
 	int import_sndfiles (std::vector<std::string>              paths,
 	                     Editing::ImportDisposition            disposition,
