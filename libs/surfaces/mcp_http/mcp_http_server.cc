@@ -47,6 +47,10 @@
 #include "pbd/stateful_diff_command.h"
 #include "pbd/xml++.h"
 
+#include "ardour/control_protocol_manager.h"
+#include "ardour/monitor_control.h"
+#include "ardour/io.h"
+#include "ardour/port.h"
 #include "ardour/amp.h"
 #include "ardour/audio_track.h"
 #include "ardour/audioengine.h"
@@ -228,6 +232,7 @@ canonical_tool_name (std::string tool_name)
 	}
 
 	static const char* known_groups[] = {
+        "routing", "engine", "control_surfaces",
 		"ui",
 		"session",
 		"transport",
@@ -3516,6 +3521,8 @@ handle_track_set_solo_tool (ARDOUR::Session& session, const pt::ptree& root, con
 	    id,
 	    std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"Route solo update submitted\"}],\"structuredContent\":") + structured.str () + "}");
 }
+
+#include "connection_tools.inc"
 
 static std::string
 handle_track_set_rec_enable_tool (ARDOUR::Session& session, const pt::ptree& root, const std::string& id)
@@ -8083,6 +8090,25 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 
 	if (method == "tools/call") {
 		std::string tool_name = canonical_tool_name (root.get<std::string> ("params.name", ""));
+        if (tool_name == "control_surfaces/list" || tool_name == "control_surfaces/set_active" || tool_name == "control_surfaces/set_auto_enable" || tool_name == "routing/list_ports" || tool_name == "routing/set_connection" || tool_name == "track/get_io" || tool_name == "track/set_monitoring" || tool_name == "engine/set_buffer_size" || tool_name == "plugin/set_editor_visible") {
+            if (!_event_loop) return jsonrpc_error (id, -32000, "Main event loop unavailable");
+            struct SetupReply { std::mutex mutex; std::condition_variable cv; bool done=false, cancelled=false; std::string response; };
+            auto reply=std::make_shared<SetupReply>();
+            const bool queued=_event_loop->call_slot (MISSING_INVALIDATOR, [this,reply,root,id,tool_name] {
+                std::lock_guard<std::mutex> lock(reply->mutex);
+                if (reply->cancelled) return;
+                try { reply->response=handle_connection_tool(_session,root,id,tool_name); }
+                catch (std::exception const& e) { reply->response=jsonrpc_error(id,-32000,e.what()); }
+                reply->done=true; reply->cv.notify_one();
+            });
+            if (!queued) return jsonrpc_error(id,-32000,"Cannot queue connection operation");
+            std::unique_lock<std::mutex> lock(reply->mutex);
+            if (!reply->cv.wait_for(lock,std::chrono::seconds(5),[&]{return reply->done;})) {
+                reply->cancelled=true; return jsonrpc_error(id,-32000,"Connection operation timed out");
+            }
+            return reply->response;
+        }
+
         if (tool_name == "ui/canvas_pointer") {
             const double x = root.get<double> ("params.arguments.x", -1), y = root.get<double> ("params.arguments.y", -1);
             if (!std::isfinite (x) || !std::isfinite (y) || x < 0 || y < 0) return jsonrpc_error (id, -32602, "Invalid canvas coordinates");
@@ -8152,7 +8178,7 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 
 		/* Undo commands can change editor selection and destroy region views.
 		 * Execute their entire history transaction on the GUI event loop. */
-		if (tool_name == "session/undo" || tool_name == "session/redo") {
+		if (tool_name == "session/undo" || tool_name == "session/redo" || tool_name == "session/save") {
 			if (!_event_loop) return jsonrpc_error (id, -32000, "UI event loop unavailable");
 			struct HistoryReply {
 				std::mutex mutex;

@@ -5,7 +5,22 @@ R"mcp(
       "name": "track_set_frozen",
       "title": "Freeze or Unfreeze Track",
       "description": "Render an eligible stopped track to frozen audio, or restore its original MIDI/audio and processors. Playback must be stopped. Long renders may continue after a request timeout; query frozen state before retrying.",
-      "inputSchema": {"type":"object","properties":{"id":{"type":"string"},"frozen":{"type":"boolean"}},"required":["id","frozen"],"additionalProperties":false}
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "frozen": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "frozen"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "name": "hello_world",
@@ -3762,7 +3777,14 @@ R"mcp(
           "shift": {
             "type": "boolean"
           },
-          "button": {"type": "integer", "enum": [1, 3], "description": "1 is left click (default), 3 is right click."},
+          "button": {
+            "type": "integer",
+            "enum": [
+              1,
+              3
+            ],
+            "description": "1 is left click (default), 3 is right click."
+          },
           "buttonDown": {
             "type": "boolean"
           }
@@ -3773,6 +3795,174 @@ R"mcp(
           "event",
           "x",
           "y"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "routing_list_ports",
+      "description": "List live audio and MIDI ports, directions, physical status and current connections. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "routing_set_connection",
+      "description": "Connect or disconnect one existing output/input port pair. Rejects missing ports, reversed directions and mismatched audio/MIDI types. Preserves all other connections.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "connected": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "source",
+          "destination",
+          "connected"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "track_get_io",
+      "description": "Read route input/output ports, their connections, and current monitoring choice.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "track_set_monitoring",
+      "description": "Set a track monitoring choice: auto, input, disk, or cue (input plus disk).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "input",
+              "disk",
+              "cue"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "mode"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "engine_set_buffer_size",
+      "description": "Set the audio buffer size while transport is stopped. Returns the actual backend buffer size.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "frames": {
+            "type": "integer",
+            "minimum": 32,
+            "maximum": 8192
+          }
+        },
+        "required": [
+          "frames"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "plugin_set_editor_visible",
+      "description": "Show or hide the native editor of a route plugin, on the main event loop.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pluginIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "pluginIndex",
+          "visible"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "control_surfaces_list",
+      "description": "Read known control surfaces, active status, and global automatic activation setting.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "control_surfaces_set_active",
+      "description": "Activate or deactivate one named control surface. This MCP server cannot deactivate itself. Does not change automatic activation preference.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "config": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "active"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "control_surfaces_set_auto_enable",
+      "description": "Set global automatic activation of newly detected control surfaces. Existing active surfaces are unchanged. Disable when a plugin owns the hardware MIDI ports.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
         ],
         "additionalProperties": false
       }
