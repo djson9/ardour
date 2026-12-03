@@ -293,3 +293,45 @@ In Copilot CLI:
 
 - For destructive edits (delete, move, normalize, overwrite), test first in duplicate sessions or snapshots.
 - Use `session/save` and/or `session/quick_snapshot` before large automated edits.
+
+## Hardware setup without UI automation
+
+The following tools execute on Ardour's main event loop. They accept slash,
+underscore and dotted aliases and expose their schemas through `tools/list`.
+
+- `routing/list_ports`: live audio/MIDI ports, direction, physical status and connections.
+- `routing/set_connection`: change one output/input connection without clearing other routing.
+- `track/get_io`: route ports and monitoring choice (0 auto, 1 input, 2 disk, 3 cue).
+- `track/set_monitoring`: choose `auto`, `input`, `disk` or `cue` for a track.
+- `engine/set_buffer_size`: request 32–8192 frames with transport stopped. The backend may
+  apply the request asynchronously; read `session/get_info` to confirm the final buffer size.
+- `plugin/set_editor_visible`: show/hide a native plugin editor by route ID and plugin index.
+- `control_surfaces/list`: inspect active surfaces and automatic activation.
+- `control_surfaces/set_active`: activate/deactivate one surface. MCP cannot disable itself.
+- `control_surfaces/set_auto_enable`: persist Ardour's global automatic surface activation
+  preference. Existing active surfaces must be deactivated separately.
+
+A plugin that opens Launchpad MIDI ports directly must own the device: disable
+Ardour's native Novation Launchpad X surface and automatic surface activation before
+connecting the plugin. This prevents the native surface from changing the layout or
+lights. Explicitly enabled surfaces continue to work. Re-enable automatic activation
+when returning to Ardour's native hardware control workflow.
+
+For Chord Grid MIDI, use `plugin/get_description` to find **Launchpad enabled**, then
+set it to 1 using `plugin/set_parameter`. The plugin connects on its message thread,
+remembers its ports in saved state, and retries after unplug/replug. Route the plugin
+track's MIDI output to a separate MIDI track containing an instrument; monitor input
+on both and record-arm the destination to capture the generated chord notes.
+
+Monitoring changes are also asynchronous; use `track/get_io` for readback. Save with
+`session/save` after setup. State saving executes on the main event loop because
+native plugin state may require that thread.
+
+Validate a live test session with
+`python3 tools/dev/verify-mcp-connections.py --track-id <MIDI-track-id>`.
+
+`tools/dev/start-launchpad.py --session-root '/Volumes/um_ak/Chord Grid'`
+opens the prepared `Launchpad Piano` session in `~/Applications/Ardour9.app` and
+restores its live setup exclusively through MCP. It refuses to modify another open
+session or a running transport. The launcher also reapplies the buffer size and
+record arm, which Ardour does not necessarily restore on session open.
