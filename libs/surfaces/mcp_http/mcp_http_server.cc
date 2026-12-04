@@ -2768,9 +2768,19 @@ plugin_descriptor_json (const std::shared_ptr<ARDOUR::Route>& route, int plugin_
 			ss << ",\"currentValue\":" << c->get_value ()
 			   << ",\"currentInterface\":" << c->internal_to_interface (c->get_value ());
 		} else {
-			ss << ",\"currentValue\":0"
-			   << ",\"currentInterface\":0";
+            // Output meters have no AutomationControl. Read their live plugin
+            // value rather than fabricating zero for every read-only parameter.
+            const double value = pip->get_parameter (controlid);
+            const double normalized = pd.to_interface (value);
+            ss << ",\"currentValue\":";
+            if (std::isfinite(value)) ss << value; else ss << "null";
+            ss << ",\"currentInterface\":";
+            if (std::isfinite(normalized)) ss << normalized; else ss << "null";
 		}
+        if (pip->parameter_is_output(controlid)) {
+            std::string display;
+            if (pip->print_parameter(controlid, display)) ss << ",\"displayValue\":\"" << json_escape(display) << "\"";
+        }
 
 		ss << "}";
 	}
@@ -8090,14 +8100,14 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 
 	if (method == "tools/call") {
 		std::string tool_name = canonical_tool_name (root.get<std::string> ("params.name", ""));
-        if (tool_name == "control_surfaces/list" || tool_name == "control_surfaces/set_active" || tool_name == "control_surfaces/set_auto_enable" || tool_name == "routing/list_ports" || tool_name == "routing/set_connection" || tool_name == "track/get_io" || tool_name == "track/set_monitoring" || tool_name == "engine/set_buffer_size" || tool_name == "plugin/set_editor_visible") {
+        if (tool_name == "plugin/get_description" || tool_name == "control_surfaces/list" || tool_name == "control_surfaces/set_active" || tool_name == "control_surfaces/set_auto_enable" || tool_name == "routing/list_ports" || tool_name == "routing/set_connection" || tool_name == "track/get_io" || tool_name == "track/set_monitoring" || tool_name == "engine/set_buffer_size" || tool_name == "plugin/set_editor_visible") {
             if (!_event_loop) return jsonrpc_error (id, -32000, "Main event loop unavailable");
             struct SetupReply { std::mutex mutex; std::condition_variable cv; bool done=false, cancelled=false; std::string response; };
             auto reply=std::make_shared<SetupReply>();
             const bool queued=_event_loop->call_slot (MISSING_INVALIDATOR, [this,reply,root,id,tool_name] {
                 std::lock_guard<std::mutex> lock(reply->mutex);
                 if (reply->cancelled) return;
-                try { reply->response=handle_connection_tool(_session,root,id,tool_name); }
+                try { reply->response=tool_name=="plugin/get_description" ? handle_plugin_tool_call(_session,_event_loop,tool_name,root,id) : handle_connection_tool(_session,root,id,tool_name); }
                 catch (std::exception const& e) { reply->response=jsonrpc_error(id,-32000,e.what()); }
                 reply->done=true; reply->cv.notify_one();
             });
