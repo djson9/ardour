@@ -335,3 +335,10 @@ opens the prepared `Launchpad Piano` session in `~/Applications/Ardour9.app` and
 restores its live setup exclusively through MCP. It refuses to modify another open
 session or a running transport. The launcher also reapplies the buffer size and
 record arm, which Ardour does not necessarily restore on session open.
+
+`plugin/get_description` reads output/meter values directly from the plugin when
+there is no automation control; it must not report an invented zero. Output
+parameters also include `displayValue` when the plugin provides formatted text.
+Descriptor/formatting queries execute on the main thread for native VST3 controller
+compatibility. Test a connected Chord Grid instance with
+`verify-mcp-connections.py --track-id <id> --check-launchpad`.
