@@ -85,6 +85,55 @@ handle_connection_tool (ARDOUR::Session& session, const pt::ptree& root,
         if(engine.set_buffer_size(frames)!=0)return jsonrpc_error(id,-32000,"Backend rejected buffer size");
         return result("{\"submitted\":true,\"requestedFrames\":"+std::to_string(frames)+",\"bufferFrames\":"+std::to_string(engine.samples_per_cycle())+"}");
     }
+    if(tool=="engine/get_audio_setup"||tool=="engine/set_audio_device") {
+        auto backend=engine.current_backend();
+        if(!backend)return jsonrpc_error(id,-32000,"No audio backend loaded");
+        const bool separate=backend->use_separate_input_and_output_devices();
+        const auto inputs=separate?backend->enumerate_input_devices():backend->enumerate_devices();
+        const auto outputs=separate?backend->enumerate_output_devices():backend->enumerate_devices();
+        auto known=[](const std::vector<AudioBackend::DeviceStatus>& list,const std::string& name){
+            for(auto const& d:list)if(d.name==name)return true;
+            return false;
+        };
+        std::string warning;
+        if(tool=="engine/set_audio_device") {
+            const auto device=root.get<std::string>("params.arguments.device","");
+            const auto input=root.get<std::string>("params.arguments.inputDevice",device);
+            const auto output=root.get<std::string>("params.arguments.outputDevice",device);
+            const int rate=root.get<int>("params.arguments.sampleRate",0);
+            const int frames=root.get<int>("params.arguments.bufferFrames",0);
+            if(input.empty()&&output.empty())return jsonrpc_error(id,-32602,"Provide device, or inputDevice and/or outputDevice");
+            if(!session.transport_stopped())return jsonrpc_error(id,-32602,"Stop transport before changing the audio device");
+            if(!output.empty()&&!known(outputs,output))return jsonrpc_error(id,-32602,"Unknown output device: "+output+" (see engine_get_audio_setup)");
+            if(!input.empty()&&!known(inputs,input))return jsonrpc_error(id,-32602,"Unknown input device: "+input+" (see engine_get_audio_setup)");
+            if(frames!=0&&(frames<32||frames>8192))return jsonrpc_error(id,-32602,"bufferFrames must be between 32 and 8192");
+            if(engine.running()&&engine.stop()!=0)return jsonrpc_error(id,-32000,"Could not stop the audio engine");
+            int rc=0;
+            if(separate) {
+                if(!input.empty())rc|=backend->set_input_device_name(input);
+                if(!output.empty())rc|=backend->set_output_device_name(output);
+            } else rc|=backend->set_device_name(output.empty()?input:output);
+            if(rate>0)rc|=backend->set_sample_rate(rate);
+            if(frames>0)rc|=backend->set_buffer_size(frames);
+            if(rc!=0)warning="Backend rejected part of the device configuration";
+            if(engine.start()!=0)return jsonrpc_error(id,-32000,"Audio engine failed to restart; "+(warning.empty()?std::string("check the device"):warning));
+        }
+        auto list=[](const std::vector<AudioBackend::DeviceStatus>& v){
+            std::ostringstream o;o<<'[';bool first=true;
+            for(auto const& d:v){if(!first)o<<',';first=false;o<<"{\"name\":\""<<json_escape(d.name)<<"\",\"available\":"<<(d.available?"true":"false")<<'}';}
+            o<<']';return o.str();
+        };
+        std::ostringstream out;
+        out<<"{\"backend\":\""<<json_escape(backend->name())<<"\",\"running\":"<<(engine.running()?"true":"false")
+           <<",\"separateInputOutput\":"<<(separate?"true":"false")
+           <<",\"device\":\""<<json_escape(backend->device_name())<<"\""
+           <<",\"inputDevice\":\""<<json_escape(backend->input_device_name())<<"\""
+           <<",\"outputDevice\":\""<<json_escape(backend->output_device_name())<<"\""
+           <<",\"sampleRate\":"<<backend->sample_rate()<<",\"bufferFrames\":"<<backend->buffer_size();
+        if(!warning.empty())out<<",\"warning\":\""<<json_escape(warning)<<"\"";
+        out<<",\"inputDevices\":"<<list(inputs)<<",\"outputDevices\":"<<list(outputs)<<'}';
+        return result(out.str());
+    }
     const auto route=route_by_mcp_id(session,root.get<std::string>("params.arguments.id",""));
     if(!route)return jsonrpc_error(id,-32602,"Route not found");
     if(tool=="plugin/set_editor_visible") {

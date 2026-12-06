@@ -53,6 +53,7 @@
 #include "ardour/port.h"
 #include "ardour/amp.h"
 #include "ardour/audio_track.h"
+#include "ardour/audio_backend.h"
 #include "ardour/audioengine.h"
 #include "ardour/audioregion.h"
 #include "ardour/dB.h"
@@ -8167,7 +8168,7 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 
 	if (method == "tools/call") {
 		std::string tool_name = canonical_tool_name (root.get<std::string> ("params.name", ""));
-        if (tool_name == "plugin/get_description" || tool_name == "control_surfaces/list" || tool_name == "control_surfaces/set_active" || tool_name == "control_surfaces/set_auto_enable" || tool_name == "routing/list_ports" || tool_name == "routing/set_connection" || tool_name == "track/get_io" || tool_name == "track/set_monitoring" || tool_name == "engine/set_buffer_size" || tool_name == "plugin/set_editor_visible") {
+        if (tool_name == "plugin/get_description" || tool_name == "control_surfaces/list" || tool_name == "control_surfaces/set_active" || tool_name == "control_surfaces/set_auto_enable" || tool_name == "routing/list_ports" || tool_name == "routing/set_connection" || tool_name == "track/get_io" || tool_name == "track/set_monitoring" || tool_name == "engine/set_buffer_size" || tool_name == "engine/get_audio_setup" || tool_name == "engine/set_audio_device" || tool_name == "plugin/set_editor_visible") {
             if (!_event_loop) return jsonrpc_error (id, -32000, "Main event loop unavailable");
             struct SetupReply { std::mutex mutex; std::condition_variable cv; bool done=false, cancelled=false; std::string response; };
             auto reply=std::make_shared<SetupReply>();

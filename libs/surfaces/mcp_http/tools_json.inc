@@ -3908,6 +3908,30 @@ R"mcp(
       }
     },
     {
+      "name": "engine_get_audio_setup",
+      "description": "Report the audio backend, current input/output device, sample rate, buffer size, and the devices available for input and output.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "engine_set_audio_device",
+      "description": "Switch the audio interface while transport is stopped: briefly stops and restarts the audio engine on the chosen device. Use device for one interface, or inputDevice/outputDevice separately (CoreAudio accepts \"None\" for input). Optional sampleRate and bufferFrames. Names come from engine_get_audio_setup.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "device": {"type": "string"},
+          "inputDevice": {"type": "string"},
+          "outputDevice": {"type": "string"},
+          "sampleRate": {"type": "integer"},
+          "bufferFrames": {"type": "integer", "minimum": 32, "maximum": 8192}
+        },
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "engine_set_buffer_size",
       "description": "Set the audio buffer size while transport is stopped. Returns the actual backend buffer size.",
       "inputSchema": {
