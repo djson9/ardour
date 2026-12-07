@@ -112,6 +112,72 @@ void canvas_labels (ArdourCanvas::Item* item, std::ostringstream& out, unsigned&
  }
  for (auto* child : item->items ()) canvas_labels (child, out, count, depth+1);
 }
+Gtk::Widget* widget_with_data (Gtk::Widget* widget, const char* key) {
+	if (!widget) return nullptr;
+	if (widget->get_data (key)) return widget;
+	if (auto* container = dynamic_cast<Gtk::Container*> (widget)) for (auto* child : container->get_children ()) {
+		if (auto* found = widget_with_data (child, key)) return found;
+	}
+	return nullptr;
+}
+/* A widget path is dot-separated child indices from the window, optionally
+ * rooted at the device panel: "0.2.1", "device-panel" or "device-panel:1.0". */
+Gtk::Widget* resolve_widget (Gtk::Window* window, std::string path) {
+	Gtk::Widget* current = window;
+	if (path.compare (0, 12, "device-panel") == 0) {
+		current = widget_with_data (window, "ardour-device-panel");
+		path = path.size () > 13 ? path.substr (13) : std::string ();
+	}
+	std::istringstream parts (path);
+	std::string part;
+	while (current && std::getline (parts, part, '.')) {
+		if (part.empty () || part.find_first_not_of ("0123456789") != std::string::npos || part.size () > 6) return nullptr;
+		auto* container = dynamic_cast<Gtk::Container*> (current);
+		if (!container) return nullptr;
+		std::vector<Gtk::Widget*> children = container->get_children ();
+		const size_t index = std::stoul (part);
+		current = index < children.size () ? children[index] : nullptr;
+	}
+	return current;
+}
+void widget_root_origin (Gtk::Widget* widget, int& x, int& y) {
+	x = y = 0;
+	if (!widget->get_window ()) return;
+	widget->get_window ()->get_origin (x, y);
+	if (!gtk_widget_get_has_window (widget->gobj ())) {
+		x += widget->get_allocation ().get_x ();
+		y += widget->get_allocation ().get_y ();
+	}
+}
+void widget_tree (Gtk::Widget* widget, std::string const& path, std::ostringstream& out, unsigned& count, unsigned depth, unsigned max_depth) {
+	if (!widget || !widget->get_visible () || count >= 700) return;
+	GtkWidget* g = widget->gobj ();
+	if (count++) out << ',';
+	int x = 0, y = 0;
+	widget_root_origin (widget, x, y);
+	out << "{\"path\":" << quote (path) << ",\"type\":" << quote (G_OBJECT_TYPE_NAME (g));
+	if (widget->get_name () != G_OBJECT_TYPE_NAME (g)) out << ",\"name\":" << quote (widget->get_name ());
+	if (auto* label = dynamic_cast<Gtk::Label*> (widget)) out << ",\"text\":" << quote (label->get_text ());
+	else if (GTK_IS_ENTRY (g)) out << ",\"text\":" << quote (gtk_entry_get_text (GTK_ENTRY (g)));
+	else if (GTK_IS_BUTTON (g) && gtk_button_get_label (GTK_BUTTON (g))) out << ",\"text\":" << quote (gtk_button_get_label (GTK_BUTTON (g)));
+	else if (GTK_IS_FRAME (g) && gtk_frame_get_label (GTK_FRAME (g))) out << ",\"text\":" << quote (gtk_frame_get_label (GTK_FRAME (g)));
+	if (gchar* tip = gtk_widget_get_tooltip_text (g)) { out << ",\"tooltip\":" << quote (tip); g_free (tip); }
+	if (GTK_IS_TOGGLE_BUTTON (g)) out << ",\"active\":" << (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (g)) ? "true" : "false");
+	out << ",\"x\":" << x << ",\"y\":" << y << ",\"width\":" << widget->get_allocation ().get_width () << ",\"height\":" << widget->get_allocation ().get_height ();
+	if (!gtk_widget_is_sensitive (g)) out << ",\"sensitive\":false";
+	if (!widget->get_mapped ()) out << ",\"mapped\":false";
+	if (gtk_widget_has_focus (g)) out << ",\"focus\":true";
+	if (gtk_grab_get_current () == g) out << ",\"grab\":true";
+	out << "}";
+	if (depth >= max_depth) return;
+	if (auto* container = dynamic_cast<Gtk::Container*> (widget)) {
+		std::vector<Gtk::Widget*> children = container->get_children ();
+		for (size_t i = 0; i < children.size (); ++i) {
+			const bool rooted = path.empty () || path == "device-panel";
+			widget_tree (children[i], path + (path.empty () ? "" : rooted ? ":" : ".") + std::to_string (i), out, count, depth + 1, max_depth);
+		}
+	}
+}
 struct Reply {
 	std::mutex mutex;
 	std::condition_variable cv;
@@ -203,6 +269,71 @@ ArdourSurface::mcp_ui_call (PBD::EventLoop* loop, std::string const& tool,
     out << "{\"delivered\":true,\"handled\":" << (handled ? "true" : "false")
         << ",\"xRoot\":" << ox << ",\"yRoot\":" << oy << ",\"width\":" << target->get_allocation ().get_width () << ",\"height\":" << target->get_allocation ().get_height () << "}";
    }
+  } else if (tool == "ui/widget_tree" || tool == "ui/widget_pointer") {
+			Gtk::Window* window = nullptr;
+			for (auto* w : Gtk::Window::list_toplevels ()) if (w->get_visible () && w->get_title () == window_name) { window = w; break; }
+			Gtk::Widget* target = window ? resolve_widget (window, group) : nullptr;
+			double x = -1, y = -1; int button = 1;
+			std::istringstream numbers (key_name); numbers.imbue (std::locale::classic ()); numbers >> x >> y >> button;
+			if (!target) {
+				out << "{\"error\":\"Window or widget path not found\"}";
+			} else if (tool == "ui/widget_tree") {
+				unsigned count = 0;
+				const unsigned max_depth = x >= 1 && x <= 64 ? unsigned (x) : 64;
+				out << "{\"widgets\":[";
+				widget_tree (target, group, out, count, 0, max_depth);
+				out << "],\"count\":" << count << ",\"truncated\":" << (count >= 700 ? "true" : "false") << "}";
+			} else if (!target->get_window () || !target->get_mapped () ||
+			           (action_name != "press" && action_name != "release" && action_name != "click" && action_name != "doublePress")) {
+				out << "{\"error\":\"Widget is not on screen, or the event is not press, release, click or doublePress\"}";
+			} else {
+				const auto allocation = target->get_allocation ();
+				if (x < 0 || y < 0) { x = allocation.get_width () / 2.0; y = allocation.get_height () / 2.0; }
+				if (button != 1 && button != 3) button = 1;
+				/* Events are reported relative to the GdkWindow the widget draws in. */
+				GdkWindow* event_window = GTK_IS_ENTRY (target->gobj ()) ? GTK_ENTRY (target->gobj ())->text_area : target->get_window ()->gobj ();
+				double wx = x, wy = y;
+				if (!gtk_widget_get_has_window (target->gobj ())) { wx += allocation.get_x (); wy += allocation.get_y (); }
+				int ox = 0, oy = 0;
+				gdk_window_get_origin (event_window, &ox, &oy);
+				out << "{\"widget\":" << quote (G_OBJECT_TYPE_NAME (target->gobj ())) << ",\"xRoot\":" << wx + ox << ",\"yRoot\":" << wy + oy << ",\"events\":[";
+				/* Deliver like GTK does: to the widget, then up through its ancestors until one handles it. */
+				auto deliver = [&] (GdkEvent* event, const char* label, bool first) {
+					std::string handler;
+					for (GtkWidget* w = target->gobj (); w; w = gtk_widget_get_parent (w)) {
+						if (!gtk_widget_is_sensitive (w)) { handler = std::string ("insensitive:") + G_OBJECT_TYPE_NAME (w); break; }
+						if (gtk_widget_event (w, event)) { handler = G_OBJECT_TYPE_NAME (w); break; }
+					}
+					gdk_event_free (event);
+					out << (first ? "" : ",") << "{\"event\":" << quote (label) << ",\"handledBy\":" << quote (handler) << "}";
+				};
+				auto button_event = [&] (GdkEventType type, guint state) {
+					GdkEvent* event = gdk_event_new (type);
+					event->any.window = GDK_WINDOW (g_object_ref (event_window)); event->any.send_event = true;
+					event->button.time = guint32 (g_get_monotonic_time () / 1000);
+					event->button.x = wx; event->button.y = wy; event->button.x_root = wx + ox; event->button.y_root = wy + oy;
+					event->button.state = state; event->button.button = button;
+					return event;
+				};
+				const guint held = button == 3 ? GDK_BUTTON3_MASK : GDK_BUTTON1_MASK;
+				bool first = true;
+				if (action_name != "release") {
+					/* Native buttons need a pointer-enter before a press to arm their click. */
+					GdkEvent* enter = gdk_event_new (GDK_ENTER_NOTIFY);
+					enter->crossing.window = GDK_WINDOW (g_object_ref (event_window)); enter->crossing.send_event = true;
+					enter->crossing.x = wx; enter->crossing.y = wy; enter->crossing.x_root = wx + ox; enter->crossing.y_root = wy + oy;
+					enter->crossing.mode = GDK_CROSSING_NORMAL; enter->crossing.detail = GDK_NOTIFY_NONLINEAR;
+					gtk_widget_event (target->gobj (), enter); gdk_event_free (enter);
+					deliver (button_event (GDK_BUTTON_PRESS, 0), "press", first); first = false;
+				}
+				if (action_name == "doublePress") {
+					deliver (button_event (GDK_BUTTON_RELEASE, held), "release", first);
+					deliver (button_event (GDK_BUTTON_PRESS, 0), "press", false);
+					deliver (button_event (GDK_2BUTTON_PRESS, 0), "doublePress", false);
+				}
+				if (action_name != "press") { deliver (button_event (GDK_BUTTON_RELEASE, held), "release", first); }
+				out << "]}";
+			}
   } else if (tool == "ui/set_warp_control") {
    Gtk::Widget* target = nullptr;
    for (Gtk::Window* w : Gtk::Window::list_toplevels ()) {
@@ -341,7 +472,7 @@ ArdourSurface::mcp_ui_call (PBD::EventLoop* loop, std::string const& tool,
 		reply->cv.notify_one ();
 	});
 	if (!queued) return "{\"error\":\"Could not queue UI request\"}";
-	if (tool != "ui/get_state" && tool != "ui/get_logs" && tool != "ui/set_warp_control" && tool != "ui/canvas_pointer") return "{\"queued\":true}";
+	if (tool != "ui/get_state" && tool != "ui/get_logs" && tool != "ui/set_warp_control" && tool != "ui/canvas_pointer" && tool != "ui/widget_tree" && tool != "ui/widget_pointer") return "{\"queued\":true}";
 	std::unique_lock<std::mutex> lock (reply->mutex);
 	if (!reply->cv.wait_for (lock, std::chrono::seconds (2), [&] { return reply->done; })) {
 		reply->cancelled = true;

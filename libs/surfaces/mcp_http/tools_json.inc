@@ -3755,6 +3755,74 @@ R"mcp(
       }
     },
     {
+      "name": "ui_widget_tree",
+      "description": "List the visible GTK widgets of one Ardour window: type, name, text, tooltip, screen rectangle, and sensitive/focus/grab flags. Read-only. Each widget has a path (dot-separated child indices) that ui_widget_pointer accepts. Pass path \"device-panel\" to list only the bottom device panel. Limited to 700 widgets; narrow with path or maxDepth when truncated is true.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "window": {
+            "type": "string",
+            "description": "Exact window title from ui_get_state."
+          },
+          "path": {
+            "type": "string",
+            "description": "Subtree to list. Empty lists the whole window."
+          },
+          "maxDepth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          }
+        },
+        "required": [
+          "window"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ui_widget_pointer",
+      "description": "Deliver a synthetic mouse button event to one widget from ui_widget_tree, without moving the real pointer. The event goes to the widget and then up through its ancestors until one handles it; the result names the handler of each event, or is empty when nothing handled it. x and y are local to the widget and default to its centre. Changes whatever the click changes.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "window": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string",
+            "enum": [
+              "click",
+              "press",
+              "release",
+              "doublePress"
+            ]
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "button": {
+            "type": "integer",
+            "enum": [
+              1,
+              3
+            ]
+          }
+        },
+        "required": [
+          "window",
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "ui_set_warp_control",
       "description": "Set one visible clip Warp control by its stable warp-* control ID. Values are strings: true/false for toggles, a number for spinners, or a zero-based mode/choice index. The clip must be selected and its properties visible. Changes render asynchronously; inspect ui_get_state and region_get_info afterward.",
       "inputSchema": {

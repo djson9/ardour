@@ -8187,6 +8187,16 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
             return reply->response;
         }
 
+        if (tool_name == "ui/widget_tree" || tool_name == "ui/widget_pointer") {
+            const bool tree = tool_name == "ui/widget_tree";
+            const double x = root.get<double> ("params.arguments.x", -1), y = root.get<double> ("params.arguments.y", -1);
+            if (!std::isfinite (x) || !std::isfinite (y) || std::abs (x) > 100000 || std::abs (y) > 100000) return jsonrpc_error (id, -32602, "Invalid widget coordinates");
+            std::ostringstream numbers; numbers.imbue (std::locale::classic ());
+            if (tree) numbers << root.get<int> ("params.arguments.maxDepth", 64) << " 0 1";
+            else numbers << x << ' ' << y << ' ' << root.get<int> ("params.arguments.button", 1);
+            const auto result = mcp_ui_call (_event_loop, tool_name, root.get<std::string> ("params.arguments.event", "click"), root.get<std::string> ("params.arguments.path", ""), numbers.str (), root.get<std::string> ("params.arguments.window", ""));
+            return jsonrpc_result (id, "{\"structuredContent\":" + result + ",\"content\":[{\"type\":\"text\",\"text\":\"" + json_escape (result) + "\"}]}");
+        }
         if (tool_name == "ui/canvas_pointer") {
             const double x = root.get<double> ("params.arguments.x", -1), y = root.get<double> ("params.arguments.y", -1);
             // GTK decides whether negative header coordinates are inside an active grab.
