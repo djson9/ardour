@@ -522,6 +522,12 @@ RoutePropertiesBox::refill_processors ()
 			h = std::max<int> (h, ui->get_preferred_height () + /* frame label */ 34 * ui_scale);
 		}
 		h = std::min<int> (h, 300 * ui_scale);
+		if (Glib::getenv ("ARDOUR_LIVE_LAYOUT") == "1" && _rack_uis.empty () && !_fader_ui) {
+			/* The compact panel has a fixed height and no vertical scrollbar: keep a
+			 * plugin card inside it so its own parameter list scrolls instead of
+			 * running off the bottom of the window. */
+			h = std::min<int> (h, 176 * ui_scale);
+		}
 		_box.set_size_request (-1, h);
 		_scroller.show_all ();
 	}

@@ -1841,6 +1841,11 @@ ProcessorEntry::PluginInlineDisplay::on_button_press_event (GdkEventButton *ev)
 		}
 		return true;
 	}
+	if (ev->type == GDK_BUTTON_PRESS && (ev->button == 1 || ev->button == 3)) {
+		/* A click on the display selects its processor, like a click on the name.
+		 * Unhandled, it reached the list background and cleared the selection. */
+		return gtk_widget_event (_entry.action_widget ().gobj (), (GdkEvent*) ev);
+	}
 	return false;
 }
 
