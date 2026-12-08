@@ -3907,7 +3907,7 @@ ProcessorBox::delete_processors (const ProcSelection& targets)
 			w->hide ();
 		}
 
-		_route->remove_processor(*i);
+		_route->remove_processor_undoable (*i);
 	}
 
 	no_processor_redisplay = false;
@@ -3947,7 +3947,7 @@ ProcessorBox::idle_delete_processor (std::weak_ptr<Processor> weak_processor)
 	/* NOT copied to _mixer.selection() */
 
 	no_processor_redisplay = true;
-	_route->remove_processor (processor);
+	_route->remove_processor_undoable (processor);
 	no_processor_redisplay = false;
 	redisplay_processors ();
 

@@ -1950,6 +1950,128 @@ Route::remove_processor (std::shared_ptr<Processor> processor, ProcessorStreams*
 	return 0;
 }
 
+namespace {
+
+/** Undo step for a removed plugin. The removed object has dropped its
+ * references, so undo builds a new plugin from the state saved at removal.
+ */
+class PluginRemovalCommand : public PBD::Command
+{
+public:
+	PluginRemovalCommand (std::shared_ptr<Route> route, const XMLNode& state, const PBD::ID& before, bool has_before, bool active)
+		: PBD::Command (_("remove plugin"))
+		, _route (route)
+		, _state (state)
+		, _before (before)
+		, _has_before (has_before)
+		, _active (active)
+	{
+	}
+
+	~PluginRemovalCommand () { drop_references (); }
+
+	void operator() ()
+	{
+		std::shared_ptr<Route> route = _route.lock ();
+		PBD::ID id;
+		if (!route || !_state.get_property ("id", id)) {
+			return;
+		}
+		std::shared_ptr<Processor> proc = route->processor_by_id (id);
+		if (proc) {
+			XMLNode& latest = proc->get_state ();
+			_state = latest;
+			delete &latest;
+			_active = proc->enabled ();
+			route->remove_processor (proc);
+		}
+	}
+
+	void undo ()
+	{
+		std::shared_ptr<Route> route = _route.lock ();
+		if (route) {
+			route->restore_removed_plugin (_state, _has_before ? _before : PBD::ID (0), _active);
+		}
+	}
+
+	XMLNode& get_state () const { return *new XMLNode ("PluginRemovalCommand"); }
+
+private:
+	std::weak_ptr<Route> _route;
+	XMLNode              _state;
+	PBD::ID              _before;
+	bool                 _has_before;
+	bool                 _active;
+};
+
+}
+
+int
+Route::remove_processor_undoable (std::shared_ptr<Processor> processor)
+{
+	std::shared_ptr<PluginInsert> pi = std::dynamic_pointer_cast<PluginInsert> (processor);
+	if (!pi || is_internal_processor (processor)) {
+		return remove_processor (processor);
+	}
+
+	XMLNode& saved = processor->get_state ();
+	XMLNode  state (saved);
+	delete &saved;
+	const bool active = processor->enabled ();
+
+	PBD::ID before (0);
+	bool    has_before = false;
+	{
+		PBD::RWLock::ReaderLock lm (_processor_lock);
+		ProcessorList::iterator i = find (_processors.begin (), _processors.end (), processor);
+		if (i != _processors.end () && ++i != _processors.end ()) {
+			before     = (*i)->id ();
+			has_before = true;
+		}
+	}
+
+	const int rv = remove_processor (processor);
+	if (rv != 0) {
+		return rv;
+	}
+
+	const bool own_transaction = !_session.current_reversible_command ();
+	if (own_transaction) {
+		_session.begin_reversible_command (_("remove plugin"));
+	}
+	_session.add_command (new PluginRemovalCommand (std::dynamic_pointer_cast<Route> (shared_from_this ()), state, before, has_before, active));
+	if (own_transaction) {
+		_session.commit_reversible_command ();
+	}
+	return 0;
+}
+
+int
+Route::restore_removed_plugin (const XMLNode& state, const PBD::ID& before, bool active)
+{
+	std::shared_ptr<Processor> processor;
+	try {
+		processor.reset (new PluginInsert (_session, *this));
+		if (processor->set_state (state, Stateful::current_state_version)) {
+			return -1;
+		}
+	} catch (...) {
+		error << _("Could not bring the removed plugin back.") << endmsg;
+		return -1;
+	}
+
+	std::shared_ptr<Processor> position = before == PBD::ID (0) ? std::shared_ptr<Processor> () : processor_by_id (before);
+	if (!position) {
+		position = _amp; /* Its old neighbour is gone: keep it pre-fader. */
+	}
+	const int rv = add_processor (processor, position, 0, false);
+	if (rv == 0) {
+		processor->enable (active);
+	}
+	return rv;
+}
+
 int
 Route::replace_processor (std::shared_ptr<Processor> old, std::shared_ptr<Processor> sub, ProcessorStreams* err)
 {

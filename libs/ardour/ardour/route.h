@@ -348,6 +348,10 @@ public:
 	                       std::shared_ptr<Processor> before = {});
 
 	int remove_processor (std::shared_ptr<Processor> proc, ProcessorStreams* err = 0, bool need_process_lock = true);
+	/** Remove a processor and, for plugins, leave an undo step that puts it back with its state. */
+	int remove_processor_undoable (std::shared_ptr<Processor> proc);
+	/** Recreate a removed plugin from its saved state, ahead of the processor with the given ID if it still exists. */
+	int restore_removed_plugin (const XMLNode& state, const PBD::ID& before, bool active);
 	/** replace plugin/processor with another
 	 *
 	 * @param old processor to remove

@@ -5807,7 +5807,7 @@ handle_plugin_tool_call (ARDOUR::Session& session, PBD::EventLoop* event_loop, c
 		const std::string removed_name    = proc->name ();
 		const bool        removed_enabled = proc->enabled ();
 		const bool        removed_active  = proc->active ();
-		if (route->remove_processor (proc) != 0) {
+		if (route->remove_processor_undoable (proc) != 0) {
 			return jsonrpc_error (id, -32000, "Failed to remove plugin");
 		}
 
