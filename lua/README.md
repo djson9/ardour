@@ -27,12 +27,17 @@ that folder to `scripts/` in the checkout you want to use:
 Every build then sees the same scripts. Scripts check for the features they
 need, so an older build shows fewer menu items rather than failing.
 
+Every action script also gets a named action, `LuaScript/<file name>` (for
+example `LuaScript/set_key_range`), which can be bound to a key in the key
+bindings editor or run by name. A script added while Ardour is running gets
+its action after a script refresh or a restart.
+
 When edits take effect:
 
-- An action used from the Add Track dialog or from a right-click menu is read
-  from disk every time, so edits apply at once.
-- An action assigned to an action slot or a key is compiled when assigned;
-  assign it again after editing.
+- An action run by its name or key, from the Add Track dialog or from a
+  right-click menu is read from disk every time, so edits apply at once.
+- An action assigned to one of the 32 numbered action slots is compiled when
+  assigned; assign it again after editing.
 - A plugin script is read when Ardour starts. Instances already in a session
   keep the code they were created with.
 
@@ -53,6 +58,13 @@ When edits take effect:
   at a time, or type a value. With the "Midi Note" unit the field shows and
   takes note names as well as numbers.
 
+## Trying things from outside
+
+The MCP server's `lua_run` tool runs a chunk of Lua in the running app, with
+the same `Session`, `Editor` and `ARDOUR` a script gets, and returns what it
+printed and returned. Each call starts fresh and is sandboxed (no `os`, `io`
+or file loading). See `libs/surfaces/mcp_http/README.md`.
+
 ## Tests
 
     lua/tests/run_headless.sh lua/tests/stack_test.lua
@@ -61,3 +73,8 @@ Each test prints PASS or FAIL lines and ends with ALL PASS; the runner's exit
 status is 0 only then. Scratch sessions go in `build/lua-tests`. The tests use
 the scripts in `lua/scripts`, but a plugin script (`key_range.lua`) is found by
 name through the link above.
+
+`mcp_lua_test.py` is different: it checks `lua_run` and the named actions
+against a running Ardour window with the MCP server on:
+
+    python3 lua/tests/mcp_lua_test.py PORT
