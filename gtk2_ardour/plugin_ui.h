@@ -121,7 +121,10 @@ public:
 	virtual bool non_gtk_gui() const { return false; }
 
 	sigc::signal<void,bool> KeyboardFocused;
-	bool toggle_keyboard_capture () { if (!_focus_button.get_parent ()) { return false; } return focus_toggled (nullptr); }
+	bool toggle_keyboard_capture () { return set_keyboard_capture (!_keyboard_captured); }
+	/** Give the plugin the keys the host would use as shortcuts, or take them back.
+	 * @return false if this editor has no keyboard button, so there is nothing to capture. */
+	bool set_keyboard_capture (bool);
 
 protected:
 	std::shared_ptr<ARDOUR::PlugInsertBase> _pib;
@@ -154,6 +157,7 @@ protected:
 	ArdourWidgets::ArdourButton _pin_management_button;
 	/** a button to acquire keyboard focus */
 	Gtk::EventBox _focus_button;
+	bool _keyboard_captured = false;
 	/** an expander containing the plugin description */
 	Gtk::Expander description_expander;
 	/** an expander containing the plugin analysis graph */
@@ -402,6 +406,7 @@ public:
 
 	bool on_key_press_event (GdkEventKey*);
 	bool on_key_release_event (GdkEventKey*);
+	bool on_focus_in_event (GdkEventFocus*);
 	bool on_focus_out_event (GdkEventFocus*);
 	void on_show ();
 	void on_hide ();

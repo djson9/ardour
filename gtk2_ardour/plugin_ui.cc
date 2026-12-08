@@ -253,6 +253,7 @@ PluginUIWindow::on_hide ()
 	Window::on_hide ();
 
 	if (_pluginui) {
+		_pluginui->set_keyboard_capture (false);
 		_pluginui->on_window_hide ();
 	}
 }
@@ -484,6 +485,13 @@ PluginUIWindow::on_key_press_event (GdkEventKey* event)
 			return true;
 		}
 	}
+	/* Play and stop stay with the host while the plugin has the keyboard. */
+	if (_keyboard_focused && event->keyval == GDK_space && Keyboard::modifier_state_equals (event->state, 0)) {
+		Keyboard::magic_widget_drop_focus ();
+		relay_key_press (event, &ARDOUR_UI::instance ()->main_window ());
+		Keyboard::magic_widget_grab_focus ();
+		return true;
+	}
 	if (_keyboard_focused) {
 		if (_pluginui) {
 			_pluginui->grab_focus ();
@@ -535,6 +543,9 @@ PluginUIWindow::on_key_release_event (GdkEventKey* event)
 	}
 	if (!(event->state & Keyboard::PrimaryModifier) || event->keyval == GDK_Meta_L || event->keyval == GDK_Meta_R ||
 	    event->keyval == GDK_Control_L || event->keyval == GDK_Control_R) { _capture_shortcut_down = false; }
+	if (_keyboard_focused && event->keyval == GDK_space && Keyboard::modifier_state_equals (event->state, 0)) {
+		return true; /* the press went to the host, so the plugin gets no release either */
+	}
 	if (_keyboard_focused) {
 		if (_pluginui) {
 			if (_pluginui->non_gtk_gui ()) {
@@ -548,11 +559,26 @@ PluginUIWindow::on_key_release_event (GdkEventKey* event)
 	return relay_key_press (event, this);
 }
 
+/* A plugin window that has focus has the keyboard: the plugin's own keys
+ * work without first clicking the keyboard button, and the host's shortcuts
+ * come back as soon as another window is used. */
+bool
+PluginUIWindow::on_focus_in_event (GdkEventFocus* event)
+{
+	if (_pluginui) {
+		_pluginui->set_keyboard_capture (true);
+	}
+	return ArdourWindow::on_focus_in_event (event);
+}
+
 bool
 PluginUIWindow::on_focus_out_event (GdkEventFocus* event)
 {
 	_capture_shortcut_down = false;
 	_escape_down = false;
+	if (_pluginui) {
+		_pluginui->set_keyboard_capture (false);
+	}
 	return ArdourWindow::on_focus_out_event (event);
 }
 
@@ -1020,22 +1046,33 @@ PlugUIBase::bypass_button_release (GdkEventButton*)
 bool
 PlugUIBase::focus_toggled (GdkEventButton*)
 {
-	if (Keyboard::the_keyboard ().some_magic_widget_has_focus ()) {
-		Keyboard::the_keyboard ().magic_widget_drop_focus ();
-		_focus_button.remove ();
-		_focus_button.add (*_focus_out_image);
-		_focus_out_image->show ();
-		set_tooltip (_focus_button, string_compose (_("Click or press %2+K to allow the plugin to receive keyboard events that %1 would normally use as a shortcut"), PROGRAM_NAME, Keyboard::primary_modifier_name ()));
-		KeyboardFocused (false);
-	} else {
+	set_keyboard_capture (!_keyboard_captured);
+	return true;
+}
+
+bool
+PlugUIBase::set_keyboard_capture (bool yn)
+{
+	if (!_focus_button.get_parent ()) {
+		return false;
+	}
+	if (yn == _keyboard_captured) {
+		return true;
+	}
+	_keyboard_captured = yn;
+	_focus_button.remove ();
+	if (yn) {
 		Keyboard::the_keyboard ().magic_widget_grab_focus ();
-		_focus_button.remove ();
 		_focus_button.add (*_focus_in_image);
 		_focus_in_image->show ();
 		set_tooltip (_focus_button, string_compose (_("Click or press %2+K to allow normal use of %1 keyboard shortcuts"), PROGRAM_NAME, Keyboard::primary_modifier_name ()));
-		KeyboardFocused (true);
+	} else {
+		Keyboard::the_keyboard ().magic_widget_drop_focus ();
+		_focus_button.add (*_focus_out_image);
+		_focus_out_image->show ();
+		set_tooltip (_focus_button, string_compose (_("Click or press %2+K to allow the plugin to receive keyboard events that %1 would normally use as a shortcut"), PROGRAM_NAME, Keyboard::primary_modifier_name ()));
 	}
-
+	KeyboardFocused (yn);
 	return true;
 }
 
