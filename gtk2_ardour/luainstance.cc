@@ -19,6 +19,16 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <iomanip>
+#include <locale>
+#include <set>
+#include <sstream>
+
 #include <cairomm/context.h>
 #include <cairomm/surface.h>
 #include <pango/pangocairo.h>
@@ -1303,20 +1313,19 @@ LuaInstance::script_menu_items (ARDOUR::Session* session, std::string const& hoo
 	return rv;
 }
 
-void
-LuaInstance::run_script_menu_item (ARDOUR::Session* session, std::string const& path,
-                                   std::shared_ptr<ARDOUR::Route> route, std::shared_ptr<ARDOUR::Processor> processor)
+/* Fresh Lua state for the script file, read from disk now; run factory (args) ()
+ * with args filled in by @a fill_args */
+static void
+run_script_factory (ARDOUR::Session* session, std::string const& path, std::function<void (luabridge::LuaRef&)> const& fill_args)
 {
 	bool sandbox = UIConfiguration::instance ().get_sandbox_all_lua_scripts ();
 	LuaState lua (true, sandbox);
 	load_script_file (lua, session, path, sandbox);
 	lua_State* L = lua.getState ();
 
-	luabridge::LuaRef args (luabridge::newTable (L));
-	args["route"]     = route;
-	args["processor"] = processor;
-
 	try {
+		luabridge::LuaRef args (luabridge::newTable (L));
+		fill_args (args);
 		luabridge::LuaRef fn = luabridge::getGlobal (L, "factory");
 		if (fn.isFunction ()) {
 			fn (args)();
@@ -1329,6 +1338,316 @@ LuaInstance::run_script_menu_item (ARDOUR::Session* session, std::string const& 
 	} catch (...) {
 		PBD::warning << "Lua script failed: " << path << endmsg;
 	}
+}
+
+void
+LuaInstance::run_script_menu_item (ARDOUR::Session* session, std::string const& path,
+                                   std::shared_ptr<ARDOUR::Route> route, std::shared_ptr<ARDOUR::Processor> processor)
+{
+	run_script_factory (session, path, [&] (luabridge::LuaRef& args) {
+		args["route"]     = route;
+		args["processor"] = processor;
+	});
+}
+
+void
+LuaInstance::run_script_action (ARDOUR::Session* session, std::string const& path)
+{
+	run_script_factory (session, path, [&] (luabridge::LuaRef& args) {
+		LuaScriptParamList params = LuaScriptParams::script_params (path, "action_params");
+		LuaScriptParams::params_to_ref (&args, params);
+	});
+}
+
+namespace {
+
+/* State of one LuaInstance::run_code call, reachable from its Lua state */
+struct LuaRunState {
+	std::chrono::steady_clock::time_point deadline;
+	double                                timeout;
+	std::string*                          printed;
+};
+
+char lua_run_key; /* registry key (its address) of the LuaRunState */
+
+LuaRunState*
+lua_run_state (lua_State* L)
+{
+	lua_rawgetp (L, LUA_REGISTRYINDEX, &lua_run_key);
+	LuaRunState* s = static_cast<LuaRunState*> (lua_touserdata (L, -1));
+	lua_pop (L, 1);
+	return s;
+}
+
+void
+lua_run_hook (lua_State* L, lua_Debug*)
+{
+	LuaRunState* s = lua_run_state (L);
+	if (s && std::chrono::steady_clock::now () > s->deadline) {
+		char msg[64];
+		snprintf (msg, sizeof (msg), "timed out after %g seconds", s->timeout);
+		luaL_error (L, "%s", msg);
+	}
+}
+
+/* print: arguments joined by tabs, one line per call */
+int
+lua_run_print (lua_State* L)
+{
+	LuaRunState* s = lua_run_state (L);
+	std::string  text;
+	int const    n = lua_gettop (L);
+	for (int i = 1; i <= n; ++i) {
+		size_t      len;
+		char const* str = luaL_tolstring (L, i, &len);
+		if (i > 1) {
+			text += '\t';
+		}
+		text.append (str, len);
+		lua_pop (L, 1);
+	}
+	if (s) {
+		*s->printed += text + "\n";
+	}
+	return 0;
+}
+
+void
+lua_run_json_string (std::string& out, char const* str, size_t len)
+{
+	static char const hex[] = "0123456789abcdef";
+	out += '"';
+	for (size_t i = 0; i < len; ++i) {
+		unsigned char const c = str[i];
+		switch (c) {
+			case '"':  out += "\\\""; break;
+			case '\\': out += "\\\\"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\t': out += "\\t"; break;
+			default:
+				if (c < 0x20) {
+					out += "\\u00";
+					out += hex[c >> 4];
+					out += hex[c & 15];
+				} else {
+					out += (char) c;
+				}
+				break;
+		}
+	}
+	out += '"';
+}
+
+void
+lua_run_to_json (lua_State* L, int idx, int level, std::set<void const*>& active, std::string& out)
+{
+	idx = lua_absindex (L, idx);
+	luaL_checkstack (L, 8, "lua_run");
+
+	switch (lua_type (L, idx)) {
+		case LUA_TNIL:
+			out += "null";
+			return;
+		case LUA_TBOOLEAN:
+			out += lua_toboolean (L, idx) ? "true" : "false";
+			return;
+		case LUA_TNUMBER:
+			if (lua_isinteger (L, idx)) {
+				out += std::to_string ((long long) lua_tointeger (L, idx));
+			} else {
+				double const d = lua_tonumber (L, idx);
+				if (!std::isfinite (d)) {
+					out += "null";
+				} else {
+					std::ostringstream ss;
+					ss.imbue (std::locale::classic ());
+					ss << std::setprecision (17) << d; /* %.17g */
+					out += ss.str ();
+				}
+			}
+			return;
+		case LUA_TSTRING:
+			{
+				size_t      len;
+				char const* str = lua_tolstring (L, idx, &len);
+				lua_run_json_string (out, str, len);
+			}
+			return;
+		case LUA_TTABLE:
+			break;
+		default:
+			{
+				size_t      len;
+				char const* str = luaL_tolstring (L, idx, &len);
+				lua_run_json_string (out, str, len);
+				lua_pop (L, 1);
+			}
+			return;
+	}
+
+	if (level > 8) {
+		out += "\"<table>\"";
+		return;
+	}
+	void const* const tbl = lua_topointer (L, idx);
+	if (active.find (tbl) != active.end ()) {
+		out += "\"<cycle>\"";
+		return;
+	}
+	active.insert (tbl);
+
+	/* an array when the keys are exactly 1..n */
+	lua_Integer n       = 0;
+	bool        is_list = true;
+	lua_Integer max_key = 0;
+	lua_pushnil (L);
+	while (lua_next (L, idx)) {
+		++n;
+		if (is_list && lua_type (L, -2) == LUA_TNUMBER && lua_isinteger (L, -2) && lua_tointeger (L, -2) >= 1) {
+			max_key = std::max (max_key, lua_tointeger (L, -2));
+		} else {
+			is_list = false;
+		}
+		lua_pop (L, 1);
+	}
+
+	if (n == 0) {
+		out += "[]";
+	} else if (is_list && max_key == n) {
+		out += '[';
+		for (lua_Integer i = 1; i <= n; ++i) {
+			if (i > 1) {
+				out += ',';
+			}
+			lua_rawgeti (L, idx, i);
+			lua_run_to_json (L, -1, level + 1, active, out);
+			lua_pop (L, 1);
+		}
+		out += ']';
+	} else {
+		std::vector<std::pair<std::string, std::string> > entries;
+		lua_pushnil (L);
+		while (lua_next (L, idx)) {
+			size_t      len;
+			char const* key = luaL_tolstring (L, -2, &len);
+			std::string k (key, len);
+			lua_pop (L, 1);
+			std::string v;
+			lua_run_to_json (L, -1, level + 1, active, v);
+			entries.push_back (std::make_pair (k, v));
+			lua_pop (L, 1);
+		}
+		std::stable_sort (entries.begin (), entries.end (),
+		                  [] (std::pair<std::string, std::string> const& a, std::pair<std::string, std::string> const& b) { return a.first < b.first; });
+		out += '{';
+		for (size_t i = 0; i < entries.size (); ++i) {
+			if (i > 0) {
+				out += ',';
+			}
+			lua_run_json_string (out, entries[i].first.data (), entries[i].first.size ());
+			out += ':';
+			out += entries[i].second;
+		}
+		out += '}';
+	}
+
+	active.erase (tbl);
+}
+
+/* lua_pcall-able: argument 1 is the std::string* to write, the rest are the values */
+int
+lua_run_results_to_json (lua_State* L)
+{
+	std::string* out = static_cast<std::string*> (lua_touserdata (L, 1));
+	int const    top = lua_gettop (L);
+
+	std::set<void const*> active;
+	std::string           json ("[");
+	for (int i = 2; i <= top; ++i) {
+		if (i > 2) {
+			json += ',';
+		}
+		lua_run_to_json (L, i, 1, active, json);
+	}
+	json += ']';
+	*out = json;
+	return 0;
+}
+
+std::string
+lua_run_error (lua_State* L)
+{
+	if (lua_type (L, -1) == LUA_TSTRING) {
+		return lua_tostring (L, -1);
+	}
+	return std::string ("(error object is a ") + luaL_typename (L, -1) + " value)";
+}
+
+} // namespace
+
+bool
+LuaInstance::run_code (ARDOUR::Session* session, std::string const& code, double timeout_seconds,
+                       std::string& printed, std::string& result)
+{
+	printed.clear ();
+	result.clear ();
+
+	try {
+		LuaState  lua (true, true);
+		lua_State* L = lua.getState ();
+
+		LuaRunState state;
+		state.deadline = std::chrono::steady_clock::now () + std::chrono::duration_cast<std::chrono::steady_clock::duration> (std::chrono::duration<double> (timeout_seconds));
+		state.timeout  = timeout_seconds;
+		state.printed  = &printed;
+
+		lua.Print.connect ([&printed] (std::string s) { printed += s + "\n"; });
+
+		register_classes (L, true);
+		LuaBindings::set_session (L, session);
+		luabridge::push <PublicEditor*> (L, &PublicEditor::instance ());
+		lua_setglobal (L, "Editor");
+
+		lua_pushlightuserdata (L, &state);
+		lua_rawsetp (L, LUA_REGISTRYINDEX, &lua_run_key);
+		lua_pushcfunction (L, &lua_run_print);
+		lua_setglobal (L, "print");
+
+		int const base = lua_gettop (L);
+
+		if (luaL_loadbuffer (L, code.data (), code.size (), "=lua_run") != LUA_OK) {
+			result = lua_run_error (L);
+			return false;
+		}
+
+		lua_sethook (L, &lua_run_hook, LUA_MASKCOUNT, 10000);
+		int const rv = lua_pcall (L, 0, LUA_MULTRET, 0);
+		lua_sethook (L, NULL, 0, 0);
+
+		if (rv != LUA_OK) {
+			result = lua_run_error (L);
+			return false;
+		}
+
+		int const nresults = lua_gettop (L) - base;
+		std::string json;
+		lua_pushcfunction (L, &lua_run_results_to_json);
+		lua_insert (L, base + 1);
+		lua_pushlightuserdata (L, &json);
+		lua_insert (L, base + 2);
+		if (lua_pcall (L, nresults + 1, 0, 0) != LUA_OK) {
+			result = lua_run_error (L);
+			return false;
+		}
+		result = json;
+		return true;
+	} catch (luabridge::LuaException const& e) {
+		result = e.what ();
+	} catch (...) {
+		result = "Lua failed";
+	}
+	return false;
 }
 
 LuaInstance* LuaInstance::_instance = 0;

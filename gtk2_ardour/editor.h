@@ -628,6 +628,7 @@ private:
 	void jump_to_loop_marker (bool start);
 	void trigger_script (int nth);
 	void trigger_script_by_name (const std::string script_name, const std::string args = "");
+	void add_lua_script_actions (Glib::RefPtr<Gtk::ActionGroup>);
 	void toggle_marker_lines ();
 	void set_marker_line_visibility (bool);
 	void update_selection_markers ();

@@ -19,6 +19,7 @@
 #ifndef _ardour_lua_api_h_
 #define _ardour_lua_api_h_
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -40,6 +41,14 @@ namespace ARDOUR {
 }
 
 namespace ARDOUR { namespace LuaAPI {
+
+	/** Runs a chunk of Lua for an outside caller (the MCP lua_run tool) with the GUI's
+	 *  bindings. Installed by the GUI at startup; empty when there is no GUI. Call it on
+	 *  the GUI thread.
+	 *  @param printed  receives everything the chunk printed
+	 *  @param result   on success a JSON array of the returned values; on failure the error message
+	 *  @return true if the chunk ran without error */
+	LIBARDOUR_API extern std::function<bool (std::string const& code, double timeout_seconds, std::string& printed, std::string& result)> gui_run_lua;
 
 	/** convenience constructor for DataType::NIL with managed lifetime
 	 * @returns DataType::NIL

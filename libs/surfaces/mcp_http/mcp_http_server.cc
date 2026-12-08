@@ -60,6 +60,7 @@
 #include "ardour/disk_reader.h"
 #include "ardour/internal_send.h"
 #include "ardour/location.h"
+#include "ardour/lua_api.h"
 #include "ardour/midi_model.h"
 #include "ardour/midi_region.h"
 #include "ardour/midi_source.h"
@@ -235,6 +236,7 @@ canonical_tool_name (std::string tool_name)
 	static const char* known_groups[] = {
         "routing", "engine", "control_surfaces",
 		"ui",
+		"lua",
 		"session",
 		"transport",
 		"markers",
@@ -3172,6 +3174,45 @@ MCPHttpServer::erase_client (struct lws* wsi)
 	}
 }
 
+/* DNS-rebinding protection (MCP specification): a browser page may only
+ * talk to this server from a local origin. Native clients send no Origin. */
+static bool
+origin_allowed (struct lws* wsi)
+{
+	const int len = lws_hdr_total_length (wsi, WSI_TOKEN_ORIGIN);
+	if (len <= 0) {
+		return true;
+	}
+	if (len > 255) {
+		return false;
+	}
+	char buf[256];
+	if (lws_hdr_copy (wsi, buf, sizeof (buf), WSI_TOKEN_ORIGIN) < 0) {
+		return false;
+	}
+	std::string origin (buf);
+	if (origin.compare (0, 7, "http://") == 0) {
+		origin = origin.substr (7);
+	} else if (origin.compare (0, 8, "https://") == 0) {
+		origin = origin.substr (8);
+	} else {
+		return false;
+	}
+	static const char* hosts[] = { "localhost", "127.0.0.1", "[::1]" };
+	for (size_t i = 0; i < sizeof (hosts) / sizeof (hosts[0]); ++i) {
+		const std::string host (hosts[i]);
+		if (origin.compare (0, host.size (), host) != 0) {
+			continue;
+		}
+		const std::string rest = origin.substr (host.size ());
+		if (rest.empty ()) {
+			return true;
+		}
+		return rest.size () > 1 && rest[0] == ':' && rest.find_first_not_of ("0123456789", 1) == std::string::npos;
+	}
+	return false;
+}
+
 int
 MCPHttpServer::handle_http (struct lws* wsi, ClientContext& ctx)
 {
@@ -3198,6 +3239,9 @@ MCPHttpServer::handle_http (struct lws* wsi, ClientContext& ctx)
 		path = uri;
 
 		if (path == "/mcp") {
+			if (!origin_allowed (wsi)) {
+				return send_http_status (wsi, 403);
+			}
 			ctx.mcp_post = true;
 			return 0;
 		}
@@ -8221,6 +8265,77 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 			    root.get<std::string> ("params.arguments.window", ""));
 			return jsonrpc_result (id, "{\"content\":[{\"type\":\"text\",\"text\":" + std::string ("\"") + json_escape (result) + "\"}],\"structuredContent\":" + result + "}");
 		}
+		if (tool_name == "lua/run") {
+			const std::string code = root.get<std::string> ("params.arguments.code", "");
+			if (code.empty ()) {
+				return jsonrpc_error (id, -32602, "Missing code");
+			}
+			double timeout = root.get<double> ("params.arguments.timeoutSeconds", 10.0);
+			if (!std::isfinite (timeout)) {
+				timeout = 10.0;
+			}
+			timeout = std::max (0.1, std::min (120.0, timeout));
+
+			struct LuaReply {
+				std::mutex              mutex;
+				std::condition_variable cv;
+				bool                    done      = false;
+				bool                    cancelled = false;
+				bool                    ok        = false;
+				std::string             printed;
+				std::string             result;
+			};
+			auto reply  = std::make_shared<LuaReply> ();
+			bool ok     = false;
+			std::string printed;
+			std::string result;
+
+			const bool queued = _event_loop && _event_loop->call_slot (MISSING_INVALIDATOR, [reply, code, timeout] {
+				{
+					std::lock_guard<std::mutex> lock (reply->mutex);
+					if (reply->cancelled) {
+						return;
+					}
+				}
+				bool        ok = false;
+				std::string printed;
+				std::string result;
+				if (ARDOUR::LuaAPI::gui_run_lua) {
+					ok = ARDOUR::LuaAPI::gui_run_lua (code, timeout, printed, result);
+				} else {
+					result = "Lua is not available without the GUI";
+				}
+				std::lock_guard<std::mutex> lock (reply->mutex);
+				reply->ok      = ok;
+				reply->printed = printed;
+				reply->result  = result;
+				reply->done    = true;
+				reply->cv.notify_one ();
+			});
+
+			if (!queued) {
+				result = ARDOUR::LuaAPI::gui_run_lua ? "Ardour's interface did not answer in time (a dialog may be open)" : "Lua is not available without the GUI";
+			} else {
+				std::unique_lock<std::mutex> lock (reply->mutex);
+				if (!reply->cv.wait_for (lock, std::chrono::duration<double> (timeout + 10.0), [&] { return reply->done; })) {
+					reply->cancelled = true;
+					result = "Ardour's interface did not answer in time (a dialog may be open)";
+				} else {
+					ok      = reply->ok;
+					printed = reply->printed;
+					result  = reply->result;
+				}
+			}
+
+			const std::string structured = ok
+			    ? "{\"ok\":true,\"output\":\"" + json_escape (printed) + "\",\"result\":" + result + "}"
+			    : "{\"ok\":false,\"error\":\"" + json_escape (result) + "\",\"output\":\"" + json_escape (printed) + "\"}";
+			/* Built here rather than with jsonrpc_result, which would drop isError */
+			return std::string ("{\"jsonrpc\":\"2.0\",\"id\":") + id
+			       + ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" + json_escape (structured)
+			       + "\"}],\"structuredContent\":" + structured + ",\"isError\":" + (ok ? "false" : "true") + "}}";
+		}
+
 		if (tool_name == "hello_world") {
 			std::string caller = root.get<std::string> ("params.arguments.name", "");
 			std::string text   = "Hello from Ardour";

@@ -3746,6 +3746,31 @@ R"mcp(
       }
     },
     {
+      "name": "lua_run",
+      "title": "Run Lua",
+      "description": "Run a chunk of Lua inside Ardour on the GUI thread, with the bindings editor scripts get (Session, Editor, ARDOUR, LuaDialog, ArdourUI). Returns what the chunk printed and its return values as JSON. Each call gets a fresh, sandboxed state: no os, io, require or file loading, and nothing is kept between calls. The chunk can change the session. Avoid opening dialogs: the call only returns when the dialog is closed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Lua chunk to run. Values it returns come back as a JSON array."
+          },
+          "timeoutSeconds": {
+            "type": "number",
+            "minimum": 0.1,
+            "maximum": 120,
+            "default": 10,
+            "description": "Stop the chunk with an error after this many seconds."
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "ui_get_logs",
       "description": "Read the recent Ardour in-process log, including plugin and audio-engine errors shown in the Log window. Read-only; no window opens. Returns up to 64 KiB with severity prefixes and a truncated flag. Does not include macOS unified logs or earlier app runs.",
       "inputSchema": {

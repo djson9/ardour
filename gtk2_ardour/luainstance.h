@@ -127,6 +127,12 @@ public:
 	/** Run factory ({route=, processor=}) () from the script file, read from disk now. */
 	static void run_script_menu_item (ARDOUR::Session*, std::string const& path,
 	                                  std::shared_ptr<ARDOUR::Route>, std::shared_ptr<ARDOUR::Processor>);
+	/** Run factory (args) () from the EditorAction script file, read from disk now.
+	 *  args holds the defaults of the script's action_params, if any. */
+	static void run_script_action (ARDOUR::Session*, std::string const& path);
+	/** Run a chunk of Lua in a fresh, sandboxed state (see ARDOUR::LuaAPI::gui_run_lua) */
+	static bool run_code (ARDOUR::Session*, std::string const& code, double timeout_seconds,
+	                      std::string& printed, std::string& result);
 
 	void set_session (ARDOUR::Session* s);
 

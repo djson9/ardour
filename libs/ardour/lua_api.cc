@@ -50,6 +50,8 @@ using namespace ARDOUR;
 using namespace PBD;
 using namespace std;
 
+std::function<bool (std::string const&, double, std::string&, std::string&)> ARDOUR::LuaAPI::gui_run_lua;
+
 int
 ARDOUR::LuaAPI::datatype_ctor_null (lua_State *L)
 {

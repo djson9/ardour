@@ -123,6 +123,17 @@ The server applies port changes immediately after committing the setting.
 - `midi_note/get_json`
 - `midi_note/import_json`
 
+## Running Lua
+
+- `lua/run` (listed as `lua_run`) runs a chunk of Lua inside Ardour on the GUI thread.
+- The chunk gets the bindings editor scripts get: `Session`, `Editor`, `ARDOUR`, `LuaDialog`, `ArdourUI`.
+- Each call gets a fresh, sandboxed state. There is no `os`, `io`, `require` or file loading, and nothing is kept between calls.
+- `code` is required. `timeoutSeconds` defaults to 10 and is kept between 0.1 and 120. A chunk that runs longer is stopped with an error.
+- On success `structuredContent` is `{"ok":true,"output":"...","result":[...]}`. `output` is what the chunk printed. `result` holds the returned values as JSON.
+- On failure it is `{"ok":false,"error":"...","output":"..."}` and `isError` is true.
+- Tables become JSON arrays or objects. Ardour objects and functions come back as strings.
+- The chunk can change the session. Avoid opening dialogs: the call only returns when the dialog is closed.
+
 ## Bulk MIDI JSON Notes
 
 Use the JSON tools for fast note generation and round-trip editing:
@@ -290,6 +301,8 @@ In Copilot CLI:
 - This surface is experimental and will evolve based on user feedback.
 
 ## Safety
+
+- A request to `/mcp` that carries an `Origin` header is refused with 403 unless the origin is `localhost`, `127.0.0.1` or `[::1]` (over http or https, any port). Native clients send no `Origin` and are not affected.
 
 - For destructive edits (delete, move, normalize, overwrite), test first in duplicate sessions or snapshots.
 - Use `session/save` and/or `session/quick_snapshot` before large automated edits.

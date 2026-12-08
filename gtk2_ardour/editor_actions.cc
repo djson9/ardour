@@ -35,6 +35,7 @@
 #include "gtkmm2ext/utils.h"
 
 #include "ardour/filesystem_paths.h"
+#include "ardour/lua_api.h"
 #include "ardour/profile.h"
 #include "ardour/session.h"
 #include "ardour/types.h"
@@ -565,6 +566,16 @@ Editor::register_actions ()
 		act->set_sensitive (false);
 	}
 
+	/* One named action per EditorAction script: LuaScript/<file name> */
+	Glib::RefPtr<ActionGroup> named_script_actions = ActionManager::create_action_group (own_bindings, X_("LuaScript"));
+	add_lua_script_actions (named_script_actions);
+	LuaScripting::instance ().scripts_changed.connect (*this, invalidator (*this), std::bind (&Editor::add_lua_script_actions, this, named_script_actions), gui_context ());
+
+	/* Lua for outside callers (the MCP lua_run tool) */
+	ARDOUR::LuaAPI::gui_run_lua = [] (std::string const& code, double timeout_seconds, std::string& printed, std::string& result) {
+		return LuaInstance::run_code (ARDOUR_UI::instance ()->the_session (), code, timeout_seconds, printed, result);
+	};
+
 	ActionManager::register_action (editor_actions, "step-mouse-mode", _("Step Mouse Mode"), sigc::bind (sigc::mem_fun(*this, &Editor::step_mouse_mode), true));
 
 	RadioAction::Group edit_point_group;
@@ -875,6 +886,38 @@ Editor::global_quantization_chosen (GridType gt)
 	}
 
 	set_global_quantization (gt);
+}
+
+void
+Editor::add_lua_script_actions (Glib::RefPtr<ActionGroup> group)
+{
+	ARDOUR::LuaScriptList& scripts (LuaScripting::instance ().scripts (LuaScriptInfo::EditorAction));
+	for (ARDOUR::LuaScriptList::const_iterator s = scripts.begin (); s != scripts.end (); ++s) {
+		std::string const path = (*s)->path;
+		std::string name = Glib::path_get_basename (path);
+		if (name.size () > 4 && name.compare (name.size () - 4, 4, ".lua") == 0) {
+			name.resize (name.size () - 4);
+		}
+		for (std::string::iterator c = name.begin (); c != name.end (); ++c) {
+			if (!g_ascii_isalnum (*c) && *c != '_' && *c != '-') {
+				*c = '_';
+			}
+		}
+		if (name.empty () || ActionManager::get_action (X_("LuaScript"), name.c_str (), false)) {
+			continue; /* first one wins */
+		}
+		ActionManager::register_action (group, name.c_str (), (*s)->name.c_str (), [this, path] () {
+			if (!_session) {
+				return;
+			}
+			Glib::signal_idle ().connect ([this, path] () {
+				if (_session) {
+					LuaInstance::run_script_action (_session, path);
+				}
+				return false;
+			});
+		});
+	}
 }
 
 void
