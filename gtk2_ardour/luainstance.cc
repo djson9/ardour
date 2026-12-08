@@ -735,6 +735,9 @@ LuaInstance::bind_dialog (lua_State* L)
 	luabridge::getGlobalNamespace (L)
 		.beginNamespace ("LuaDialog")
 
+		/* widget types added after the stock set; a script can test for them */
+		.addConst ("Knob", 1)
+
 		.beginClass <LuaDialog::Message> ("Message")
 		.addConstructor <void (*) (std::string const&, std::string const&, LuaDialog::Message::MessageType, LuaDialog::Message::ButtonType)> ()
 		.addFunction ("run", &LuaDialog::Message::run)
@@ -993,6 +996,7 @@ LuaInstance::register_classes (lua_State* L, bool sandbox)
 		.addRefFunction ("get_selection_extents", &PublicEditor::get_selection_extents)
 
 		.addFunction ("current_mixer_stripable", &PublicEditor::current_mixer_stripable)
+		.addFunction ("queue_redisplay_track_views", &PublicEditor::queue_redisplay_track_views)
 
 		.addFunction ("set_selection", &PublicEditor::set_selection)
 
@@ -1230,6 +1234,101 @@ static void _lua_print (std::string s) {
 	std::cout << "LuaInstance: " << s << "\n";
 #endif
 	PBD::info << "LuaInstance: " << s << endmsg;
+}
+
+/* Fresh Lua state for a script file, read from disk now (see ARDOUR_UI::meta_route_setup) */
+static void
+load_script_file (LuaState& lua, ARDOUR::Session* session, std::string const& path, bool sandbox)
+{
+	lua.Print.connect (&_lua_print);
+	lua_State* L = lua.getState ();
+	LuaInstance::register_classes (L, sandbox);
+	LuaBindings::set_session (L, session);
+	luabridge::push <PublicEditor*> (L, &PublicEditor::instance ());
+	lua_setglobal (L, "Editor");
+	lua.do_command ("function ardour () end");
+	lua.do_file (path);
+}
+
+std::vector<LuaInstance::ScriptMenuItem>
+LuaInstance::script_menu_items (ARDOUR::Session* session, std::string const& hook,
+                                std::shared_ptr<ARDOUR::Route> route, std::shared_ptr<ARDOUR::Processor> processor)
+{
+	std::vector<ScriptMenuItem> rv;
+	if (!session) {
+		return rv;
+	}
+	bool sandbox = UIConfiguration::instance ().get_sandbox_all_lua_scripts ();
+	LuaScriptList& scripts (LuaScripting::instance ().scripts (LuaScriptInfo::EditorAction));
+	for (LuaScriptList::const_iterator s = scripts.begin (); s != scripts.end (); ++s) {
+		std::string const path = (*s)->path;
+		std::string const name = (*s)->name;
+		try {
+			if (Glib::file_get_contents (path).find (hook) == std::string::npos) {
+				continue;
+			}
+		} catch (Glib::FileError const&) {
+			continue;
+		}
+
+		LuaState lua (true, sandbox);
+		load_script_file (lua, session, path, sandbox);
+		lua_State* L = lua.getState ();
+
+		try {
+			luabridge::LuaRef fn = luabridge::getGlobal (L, hook.c_str ());
+			if (!fn.isFunction ()) {
+				continue;
+			}
+			luabridge::LuaRef res = fn (route, processor);
+			if (res.isBoolean ()) {
+				if (res.cast<bool> ()) {
+					rv.push_back (ScriptMenuItem {path, name, true});
+				}
+			} else if (res.isTable ()) {
+				ScriptMenuItem item {path, name, true};
+				if (res["label"].isString ()) {
+					item.label = res["label"].cast<std::string> ();
+				}
+				if (res["sensitive"].isBoolean () && !res["sensitive"].cast<bool> ()) {
+					item.sensitive = false;
+				}
+				rv.push_back (item);
+			}
+		} catch (luabridge::LuaException const& e) {
+			PBD::warning << "LuaException: " << e.what () << endmsg;
+		} catch (...) {
+		}
+	}
+	return rv;
+}
+
+void
+LuaInstance::run_script_menu_item (ARDOUR::Session* session, std::string const& path,
+                                   std::shared_ptr<ARDOUR::Route> route, std::shared_ptr<ARDOUR::Processor> processor)
+{
+	bool sandbox = UIConfiguration::instance ().get_sandbox_all_lua_scripts ();
+	LuaState lua (true, sandbox);
+	load_script_file (lua, session, path, sandbox);
+	lua_State* L = lua.getState ();
+
+	luabridge::LuaRef args (luabridge::newTable (L));
+	args["route"]     = route;
+	args["processor"] = processor;
+
+	try {
+		luabridge::LuaRef fn = luabridge::getGlobal (L, "factory");
+		if (fn.isFunction ()) {
+			fn (args)();
+		}
+	} catch (luabridge::LuaException const& e) {
+#ifndef NDEBUG
+		cerr << "LuaException:" << e.what () << endl;
+#endif
+		PBD::warning << "LuaException: " << e.what () << endmsg;
+	} catch (...) {
+		PBD::warning << "Lua script failed: " << path << endmsg;
+	}
 }
 
 LuaInstance* LuaInstance::_instance = 0;

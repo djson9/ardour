@@ -18,16 +18,22 @@
  */
 
 #include <algorithm>
+#include <cmath>
+#include <functional>
 
 #include <ytkmm/ytkmm.h>
 
+#include "pbd/controllable.h"
+
 #include "ardour/dB.h"
+#include "ardour/parameter_descriptor.h"
 #include "ardour/rc_configuration.h"
 
 #include "gtkmm2ext/colors.h"
 #include "gtkmm2ext/utils.h"
 
 #include "widgets/ardour_dropdown.h"
+#include "widgets/ardour_knob.h"
 #include "widgets/slider_controller.h"
 
 #include "ardour_ui.h"
@@ -376,6 +382,238 @@ public:
 protected:
 	Gtk::Adjustment _adj;
 	Gtk::SpinButton _spin;
+};
+
+/** The value behind a LuaDialogKnob: kept inside its range and, when a step
+ *  is given, on whole steps. The knob's own position is kept unrounded, so a
+ *  slow drag adds up instead of being rounded away at every movement.
+ *  While `fine` is set, the knob moves a tenth as far. */
+class LuaKnobControl : public PBD::Controllable
+{
+public:
+	LuaKnobControl (std::string const& name, double lower, double upper, double normal, double step)
+		: PBD::Controllable (name, Flag (0))
+		, _lower (lower)
+		, _upper (upper)
+		, _step (step)
+		, _normal (snap (normal))
+		, _value (_normal)
+		, _position (_normal)
+	{}
+
+	void set_value (double v, PBD::Controllable::GroupControlDisposition gcd)
+	{
+		_position = snap (v);
+		apply (_position, gcd);
+	}
+
+	float get_interface (bool = false) const
+	{
+		return _upper > _lower ? (_position - _lower) / (_upper - _lower) : 0;
+	}
+
+	void set_interface (float fraction, bool = false, PBD::Controllable::GroupControlDisposition gcd = PBD::Controllable::NoGroup)
+	{
+		if (fine) {
+			const float now = get_interface ();
+			fraction = now + (fraction - now) * 0.1f;
+		}
+		_position = std::max (_lower, std::min (_upper, _lower + fraction * (_upper - _lower)));
+		apply (snap (_position), gcd);
+	}
+
+	double get_value () const { return _value; }
+	double lower () const { return _lower; }
+	double upper () const { return _upper; }
+	double normal () const { return _normal; }
+	double step () const { return _step; }
+
+	std::string get_user_string () const
+	{
+		return printer ? printer (_value) : std::string ();
+	}
+
+	std::function<std::string (double)> printer;
+	bool fine = false;
+
+private:
+	void apply (double v, PBD::Controllable::GroupControlDisposition gcd)
+	{
+		if (v != _value) {
+			_value = v;
+			Changed (true, gcd); /* EMIT SIGNAL */
+		}
+	}
+
+	double snap (double v) const
+	{
+		if (_step > 0) {
+			v = _lower + _step * rint ((v - _lower) / _step);
+		}
+		return std::max (_lower, std::min (_upper, v));
+	}
+
+	double _lower;
+	double _upper;
+	double _step;
+	double _normal;
+	double _value;
+	double _position;
+};
+
+/** A knob with its value in a text field beside it. Turn the knob (hold
+ *  Shift to turn it slowly), scroll over it, or type a value and press Enter. With the "Midi Note" unit the
+ *  field shows note names and takes either a name or a note number. */
+class LuaDialogKnob : public LuaDialogWidget
+{
+public:
+	LuaDialogKnob (std::string const& key, std::string const& title, double lower, double upper, double dflt, double step, int digits, bool midi_note)
+		: LuaDialogWidget (key, title)
+		, _ctrl (new LuaKnobControl (title, lower, upper, dflt, step))
+		, _knob (ArdourWidgets::ArdourKnob::default_elements, ArdourWidgets::ArdourKnob::Flags (0))
+		, _digits (digits)
+		, _midi_note (midi_note)
+	{
+		_ctrl->printer = [this] (double v) { return print (v); };
+		_ctrl->Changed.connect_same_thread (_changed, [this] (bool, PBD::Controllable::GroupControlDisposition) { show (); });
+
+		const int size = 36 * UIConfiguration::instance ().get_ui_scale ();
+		_knob.set_controllable (_ctrl);
+		_knob.set_name ("processor control knob");
+		_knob.set_size_request (size, size);
+		_knob.signal_scroll_event ().connect (sigc::mem_fun (*this, &LuaDialogKnob::scroll), false);
+		_knob.signal_motion_notify_event ().connect (sigc::mem_fun (*this, &LuaDialogKnob::motion), false);
+		_knob.signal_button_press_event ().connect (sigc::mem_fun (*this, &LuaDialogKnob::press), false);
+		_knob.signal_button_release_event ().connect (sigc::mem_fun (*this, &LuaDialogKnob::release), false);
+
+		_entry.set_width_chars (7);
+		_entry.signal_activate ().connect (sigc::mem_fun (*this, &LuaDialogKnob::commit));
+		_entry.signal_focus_out_event ().connect (sigc::mem_fun (*this, &LuaDialogKnob::focus_out));
+		show ();
+
+		Gtk::Alignment* centered = Gtk::manage (new Gtk::Alignment (0, 0.5, 0, 0));
+		centered->add (_entry);
+		_box.set_spacing (8);
+		_box.pack_start (_knob, false, false);
+		_box.pack_start (*centered, false, false);
+	}
+
+	Gtk::Widget* widget ()
+	{
+		return &_box;
+	}
+
+	void assign (luabridge::LuaRef* rv) const
+	{
+		/* a value typed but not entered still counts */
+		double v;
+		if (parse (_entry.get_text (), v)) {
+			_ctrl->set_value (v, PBD::Controllable::NoGroup);
+		}
+		(*rv)[_key] = _ctrl->get_value ();
+	}
+
+protected:
+	std::string print (double v) const
+	{
+		if (_midi_note) {
+			return ARDOUR::ParameterDescriptor::midi_note_name (rint (v));
+		}
+		char buf[32];
+		snprintf (buf, sizeof (buf), "%.*f", _digits, v);
+		return buf;
+	}
+
+	bool parse (std::string text, double& v) const
+	{
+		text.erase (0, text.find_first_not_of (" \t"));
+		text.erase (text.find_last_not_of (" \t") + 1);
+		if (text.empty ()) {
+			return false;
+		}
+		if (_midi_note) {
+			const uint8_t note = ARDOUR::ParameterDescriptor::midi_note_num (text);
+			if (note < 128) {
+				v = note;
+				return true;
+			}
+		}
+		char* end = 0;
+		const double d = g_ascii_strtod (text.c_str (), &end);
+		if (end == text.c_str () || *end != '\0') {
+			return false;
+		}
+		v = d;
+		return true;
+	}
+
+	void show ()
+	{
+		_entry.set_text (print (_ctrl->get_value ()));
+	}
+
+	/* take what was typed, or put the current value back if it makes no sense */
+	void commit ()
+	{
+		double v;
+		if (parse (_entry.get_text (), v)) {
+			_ctrl->set_value (v, PBD::Controllable::NoGroup);
+		}
+		show ();
+	}
+
+	bool focus_out (GdkEventFocus*)
+	{
+		commit ();
+		return false;
+	}
+
+	/* Shift slows the drag; the knob itself then does the moving */
+	bool motion (GdkEventMotion* ev)
+	{
+		_ctrl->fine = ev->state & GDK_SHIFT_MASK;
+		if (ev->state & GDK_BUTTON1_MASK) {
+			_dragged = true;
+		}
+		return false;
+	}
+
+	bool press (GdkEventButton*)
+	{
+		_dragged = false;
+		return false;
+	}
+
+	/* The knob takes a release with Shift held as "back to the default". That
+	 * is right for a Shift-click, not for the end of a slow drag. */
+	bool release (GdkEventButton* ev)
+	{
+		if (_dragged) {
+			ev->state &= ~GDK_SHIFT_MASK;
+		}
+		return false;
+	}
+
+	/* one step per scroll click, instead of a fraction of the whole range */
+	bool scroll (GdkEventScroll* ev)
+	{
+		_ctrl->fine = ev->state & GDK_SHIFT_MASK;
+		if (_ctrl->step () <= 0) {
+			return false;
+		}
+		const bool up = ev->direction == GDK_SCROLL_UP || ev->direction == GDK_SCROLL_RIGHT;
+		_ctrl->set_value (_ctrl->get_value () + (up ? _ctrl->step () : -_ctrl->step ()), PBD::Controllable::NoGroup);
+		return true;
+	}
+
+	std::shared_ptr<LuaKnobControl> _ctrl;
+	PBD::ScopedConnection _changed;
+	ArdourWidgets::ArdourKnob _knob;
+	Gtk::Entry _entry;
+	Gtk::HBox _box;
+	int _digits;
+	bool _midi_note;
+	bool _dragged = false;
 };
 
 class LuaDialogRadio : public LuaDialogWidget
@@ -751,6 +989,28 @@ Dialog::Dialog (std::string const& title, luabridge::LuaRef lr)
 				digits = i.value ()["digits"].cast<int> ();
 			}
 			w = new LuaDialogSpinBox (key, title, lower, upper, dflt, step, digits);
+		} else if (type == "knob") {
+			double lower, upper, dflt, step;
+			int digits = 0;
+			if (!i.value ()["min"].isNumber ()) { continue; }
+			if (!i.value ()["max"].isNumber ()) { continue; }
+			lower = i.value ()["min"].cast<double> ();
+			upper = i.value ()["max"].cast<double> ();
+			if (i.value ()["default"].isNumber ()) {
+				dflt = i.value ()["default"].cast<double> ();
+			} else {
+				dflt = lower;
+			}
+			if (i.value ()["digits"].isNumber ()) {
+				digits = i.value ()["digits"].cast<int> ();
+			}
+			if (i.value ()["step"].isNumber ()) {
+				step = i.value ()["step"].cast<double> ();
+			} else {
+				step = digits == 0 ? 1.0 : 0.0;
+			}
+			const bool midi_note = i.value ()["unit"].isString () && i.value ()["unit"].cast<std::string> () == "Midi Note";
+			w = new LuaDialogKnob (key, title, lower, upper, dflt, step, digits, midi_note);
 		} else if (type == "dropdown") {
 			std::string dflt;
 			if (!i.value ()["values"].isTable ()) {

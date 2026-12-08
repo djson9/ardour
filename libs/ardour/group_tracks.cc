@@ -287,9 +287,9 @@ bool GroupTracks::drop (Session& s, RouteList selected, std::shared_ptr<Route> d
 	std::map<std::shared_ptr<Route>, Connections> old, replacement;
 	for (auto const& r : selected) {
 		if (parent (s, r) == destination) continue; // Reordering must preserve manual routing.
-		old[r] = connections (r->output ());
-		auto out = old[r];
-		if (out.empty ()) { error = "MIDI-only tracks cannot be routed through an audio group."; return false; }
+		auto out = connections (r->output ());
+		if (out.empty ()) continue; // A route with no audio outputs joins the group for arrangement only.
+		old[r] = out;
 		if (destination) {
 			if (out.size () != destination->input ()->n_ports ().n_audio ()) {
 				error = "The track and group need matching audio channel layouts."; return false;

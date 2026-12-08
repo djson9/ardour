@@ -553,6 +553,7 @@ private:
 	bool  _redisplay_pending;
 
 	Gtk::Menu *processor_menu;
+	std::weak_ptr<ARDOUR::Processor> _menu_processor;
 	gint processor_menu_map_handler (GdkEventAny *ev);
 	Gtk::Menu * build_processor_menu ();
 	void show_processor_menu (int);

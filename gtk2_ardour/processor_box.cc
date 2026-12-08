@@ -2440,6 +2440,9 @@ ProcessorBox::build_possible_remove_listener_menu ()
 	return menu;
 }
 
+/* script items added to the (shared) processor menu by the last popup */
+static std::vector<Gtk::MenuItem*> script_menu_items;
+
 void
 ProcessorBox::show_processor_menu (int arg)
 {
@@ -2457,6 +2460,35 @@ ProcessorBox::show_processor_menu (int arg)
 	auto rack = selected_rack ();
 	ungroup->set_visible (bool (rack));
 	ungroup->set_sensitive (rack && rack->can_ungroup () && !_session->actively_recording ());
+
+	for (auto* item : script_menu_items) {
+		processor_menu->remove (*item);
+		delete item;
+	}
+	script_menu_items.clear ();
+	if (auto proc = _menu_processor.lock ()) {
+		for (auto const& smi : LuaInstance::script_menu_items (_session, "processor_menu", _route, proc)) {
+			Gtk::MenuItem* item = new Gtk::MenuItem (smi.label);
+			item->set_sensitive (smi.sensitive);
+			item->show ();
+			std::string const path = smi.path;
+			std::weak_ptr<Route> wr (_route);
+			std::weak_ptr<Processor> wp (proc);
+			Session* session = _session;
+			item->signal_activate ().connect ([=] () {
+				Glib::signal_idle ().connect ([=] () {
+					std::shared_ptr<Route> r = wr.lock ();
+					std::shared_ptr<Processor> p = wp.lock ();
+					if (r && p) {
+						LuaInstance::run_script_menu_item (session, path, r, p);
+					}
+					return false;
+				});
+			});
+			processor_menu->prepend (*item);
+			script_menu_items.push_back (item);
+		}
+	}
 
 	/* Sort out the plugin submenu */
 
@@ -2953,6 +2985,7 @@ ProcessorBox::processor_button_press_event (GdkEventButton *ev, ProcessorEntry* 
 		if (std::dynamic_pointer_cast<AudioRack> (processor) && !selected_rack ()) {
 			processor_display.select (child);
 		}
+		_menu_processor = processor;
 		show_processor_menu (ev->time);
 
 		ret = true;

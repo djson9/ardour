@@ -28,6 +28,7 @@
 #include "ardour/audioengine.h"
 #include "ardour/audiofilesource.h"
 #include "ardour/audiosource.h"
+#include "ardour/group_tracks.h"
 #include "ardour/internal_send.h"
 #include "ardour/lua_api.h"
 #include "ardour/luaproc.h"
@@ -398,6 +399,138 @@ ARDOUR::LuaAPI::reset_processor_to_default ( std::shared_ptr<Processor> proc )
 		return true;
 	}
 	return false;
+}
+
+std::shared_ptr<Processor>
+ARDOUR::LuaAPI::clone_processor (Session* s, std::shared_ptr<Processor> proc)
+{
+	std::shared_ptr<PluginInsert> pi = std::dynamic_pointer_cast<PluginInsert> (proc);
+	if (!s || !pi) {
+		return std::shared_ptr<Processor> ();
+	}
+	/* same as ProcessorBox::clone_plugin */
+	std::shared_ptr<PluginInsert> p (new PluginInsert (*s, *s));
+	PBD::ID id = p->id ();
+	XMLNode state (pi->get_state ());
+	state.remove_nodes_and_delete ("Processor");
+
+	uint32_t count = 0;
+	state.get_property ("count", count);
+	state.remove_property ("count");
+
+	state.remove_property ("custom");
+	state.remove_nodes_and_delete ("ConfiguredInput");
+	state.remove_nodes_and_delete ("CustomSinks");
+	state.remove_nodes_and_delete ("ConfiguredOutput");
+	state.remove_nodes_and_delete ("PresetOutput");
+	state.remove_nodes_and_delete ("ThruMap");
+	for (uint32_t i = 0; i < count; ++i) {
+		state.remove_nodes_and_delete (string_compose ("InputMap-%1", i));
+		state.remove_nodes_and_delete (string_compose ("OutputMap-%1", i));
+	}
+
+	PBD::Stateful::ForceIDRegeneration force_ids;
+	if (p->set_state (state, Stateful::current_state_version)) {
+		return std::shared_ptr<Processor> ();
+	}
+	p->update_id (id);
+	return p;
+}
+
+bool
+ARDOUR::LuaAPI::group_is_group (std::shared_ptr<Route> r)
+{
+	return GroupTracks::is_group (r);
+}
+
+bool
+ARDOUR::LuaAPI::group_collapsed (std::shared_ptr<Route> r)
+{
+	return GroupTracks::collapsed (r);
+}
+
+void
+ARDOUR::LuaAPI::group_set_collapsed (Session* s, std::shared_ptr<Route> r, bool yn)
+{
+	if (s && r) {
+		GroupTracks::set_collapsed (*s, r, yn);
+	}
+}
+
+std::shared_ptr<Route>
+ARDOUR::LuaAPI::group_parent (Session* s, std::shared_ptr<Route> r)
+{
+	if (!s || !r) {
+		return std::shared_ptr<Route> ();
+	}
+	return GroupTracks::parent (*s, r);
+}
+
+RouteList
+ARDOUR::LuaAPI::group_children (Session* s, std::shared_ptr<Route> group, bool recursive)
+{
+	if (!s || !group) {
+		return RouteList ();
+	}
+	return GroupTracks::children (*s, group, recursive);
+}
+
+std::shared_ptr<Route>
+ARDOUR::LuaAPI::group_create (Session* s, RouteList routes, std::string& error)
+{
+	if (!s) {
+		error = "No session.";
+		return std::shared_ptr<Route> ();
+	}
+	error = "";
+	return GroupTracks::create (*s, routes, error);
+}
+
+bool
+ARDOUR::LuaAPI::group_add (Session* s, RouteList routes, std::shared_ptr<Route> group, std::string& error)
+{
+	if (!s) {
+		error = "No session.";
+		return false;
+	}
+	if (!group) {
+		error = "No track.";
+		return false;
+	}
+	if (!GroupTracks::is_group (group)) {
+		error = "Not a group track.";
+		return false;
+	}
+	return GroupTracks::drop (*s, routes, group, std::shared_ptr<Route> (), error);
+}
+
+bool
+ARDOUR::LuaAPI::group_insert_before (Session* s, RouteList routes, std::shared_ptr<Route> sibling, std::string& error)
+{
+	if (!s) {
+		error = "No session.";
+		return false;
+	}
+	if (!sibling) {
+		error = "No track.";
+		return false;
+	}
+	return GroupTracks::drop (*s, routes, GroupTracks::parent (*s, sibling), sibling, error);
+}
+
+bool
+ARDOUR::LuaAPI::group_ungroup (Session* s, std::shared_ptr<Route> group, std::string& error)
+{
+	if (!s) {
+		error = "No session.";
+		return false;
+	}
+	if (!group) {
+		error = "No track.";
+		return false;
+	}
+	error = "";
+	return GroupTracks::ungroup (*s, group, error);
 }
 
 int

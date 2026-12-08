@@ -19,6 +19,9 @@
 #pragma once
 
 #include <bitset>
+#include <memory>
+#include <string>
+#include <vector>
 
 #include <cairo.h>
 
@@ -41,6 +44,11 @@ namespace luabridge {
 
 namespace Gtk {
 	class Window;
+}
+
+namespace ARDOUR {
+	class Processor;
+	class Route;
 }
 
 typedef std::bitset<LuaSignal::LAST_SIGNAL> ActionHook;
@@ -105,6 +113,20 @@ public:
 	static void bind_dialog (lua_State* L);
 
 	static void render_action_icon (cairo_t* cr, int w, int h, uint32_t c, void* i);
+
+	struct ScriptMenuItem {
+		std::string path;   /* script file */
+		std::string label;
+		bool        sensitive;
+	};
+	/** EditorAction scripts that define a global Lua function named @a hook and
+	 *  want a menu item for this route/processor. Each script file is read from
+	 *  disk on every call. */
+	static std::vector<ScriptMenuItem> script_menu_items (ARDOUR::Session*, std::string const& hook,
+	                                                      std::shared_ptr<ARDOUR::Route>, std::shared_ptr<ARDOUR::Processor>);
+	/** Run factory ({route=, processor=}) () from the script file, read from disk now. */
+	static void run_script_menu_item (ARDOUR::Session*, std::string const& path,
+	                                  std::shared_ptr<ARDOUR::Route>, std::shared_ptr<ARDOUR::Processor>);
 
 	void set_session (ARDOUR::Session* s);
 

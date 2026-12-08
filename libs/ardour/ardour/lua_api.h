@@ -137,6 +137,54 @@ namespace ARDOUR { namespace LuaAPI {
 	 */
 	bool reset_processor_to_default (std::shared_ptr<Processor> proc);
 
+	/** copy a plugin processor including its state
+	 *
+	 * @param s Session Handle
+	 * @param proc Plugin-Insert to copy
+	 * @returns a new, unattached Plugin-Insert or nil if the processor is not a plugin
+	 */
+	std::shared_ptr<Processor> clone_processor (Session* s, std::shared_ptr<Processor> proc);
+
+	/** @returns true if the route is a group track */
+	bool group_is_group (std::shared_ptr<Route> r);
+
+	/** @returns true if the route is a collapsed group track */
+	bool group_collapsed (std::shared_ptr<Route> r);
+
+	/** collapse or expand a group track */
+	void group_set_collapsed (Session* s, std::shared_ptr<Route> r, bool yn);
+
+	/** @returns the group track containing the route, or nil at top level */
+	std::shared_ptr<Route> group_parent (Session* s, std::shared_ptr<Route> r);
+
+	/** @returns the members of a group track (all descendants if @a recursive) */
+	RouteList group_children (Session* s, std::shared_ptr<Route> group, bool recursive);
+
+	/** group sibling tracks under a new group track
+	 *
+	 * @param error set to an error message on failure
+	 * @returns the new group track or nil
+	 */
+	std::shared_ptr<Route> group_create (Session* s, RouteList routes, std::string& error);
+
+	/** move routes into a group track, after its last child
+	 *
+	 * @param error set to an error message on failure (empty if there was nothing to move)
+	 */
+	bool group_add (Session* s, RouteList routes, std::shared_ptr<Route> group, std::string& error);
+
+	/** move routes into the group of @a sibling, just before it
+	 *
+	 * @param error set to an error message on failure (empty if there was nothing to move)
+	 */
+	bool group_insert_before (Session* s, RouteList routes, std::shared_ptr<Route> sibling, std::string& error);
+
+	/** remove a group track, keeping its members
+	 *
+	 * @param error set to an error message on failure
+	 */
+	bool group_ungroup (Session* s, std::shared_ptr<Route> group, std::string& error);
+
 	/** set a plugin control-input parameter value
 	 *
 	 * This is a wrapper around set_processor_param which looks up the Processor by plugin-insert.
