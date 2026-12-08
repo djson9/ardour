@@ -15,7 +15,7 @@ recompiling. Stock Ardour scripts stay in `share/scripts`.
 | --- | --- | --- |
 | `instrument_stack.lua` | action | Layers several instruments under one notes track, inside a group track. In the Add Track dialog as "Instrument Stack"; "Convert to Instrument Stack" in an instrument's right-click menu. |
 | `key_range.lua` | plugin (MIDI filter) | "Key Range": lets through only the notes between a lowest and a highest key. |
-| `set_key_range.lua` | action | "Key Range..." in an instrument's right-click menu: pick the lowest and highest note and it puts `key_range.lua` before the instrument. |
+| `set_key_range.lua` | action | "Key Range..." in an instrument's right-click menu: set the lowest and highest note with two knobs (or type them) and it puts `key_range.lua` before the instrument. |
 
 ## How Ardour finds them
 
@@ -47,6 +47,11 @@ When edits take effect:
 - Group tracks are available as `ARDOUR.GroupTracks`.
 - Routes and processors have no `:id ()`; use `:to_stateful ():id ()`.
 - `LuaDialog` dropdowns sort their keys, and nested tables become submenus.
+- `LuaDialog` has a `knob` widget on builds where `LuaDialog.Knob` is set:
+  `{ type = "knob", key = ..., title = ..., min = ..., max = ..., default = ..., step = ..., digits = ..., unit = "Midi Note" }`.
+  It is a knob with a text field: drag it (Shift drags slowly), scroll one step
+  at a time, or type a value. With the "Midi Note" unit the field shows and
+  takes note names as well as numbers.
 
 ## Tests
 

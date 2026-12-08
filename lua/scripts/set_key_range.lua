@@ -84,20 +84,26 @@ function factory (params) return function ()
 		return true
 	end
 
-	-- Two note pickers, one submenu per octave. Returns low, high or nil when cancelled.
+	-- Ask for the two notes. Returns low, high or nil when cancelled.
 	local function ask (instrument_name, low, high)
-		local function label (n) return string.format ("%03d (%s)", n, note_name (n)) end
-		local notes = {}
-		for base = 0, 127, 12 do
-			local top, octave = math.min (base + 11, 127), {}
-			for n = base, top do octave[label (n)] = n end
-			notes[string.format ("%03d-%03d (%s to %s)", base, top, note_name (base), note_name (top))] = octave
+		local rows = { { type = "label", title = instrument_name .. " plays only:", align = "left" } }
+		if LuaDialog.Knob then
+			-- a knob each, with a field that takes a note name ("C4") or number (60)
+			rows[2] = { type = "knob", key = "low",  title = "Lowest note",  min = 0, max = 127, default = low,  unit = "Midi Note" }
+			rows[3] = { type = "knob", key = "high", title = "Highest note", min = 0, max = 127, default = high, unit = "Midi Note" }
+		else
+			-- builds without the knob widget: note pickers, one submenu per octave
+			local function label (n) return string.format ("%03d (%s)", n, note_name (n)) end
+			local notes = {}
+			for base = 0, 127, 12 do
+				local top, octave = math.min (base + 11, 127), {}
+				for n = base, top do octave[label (n)] = n end
+				notes[string.format ("%03d-%03d (%s to %s)", base, top, note_name (base), note_name (top))] = octave
+			end
+			rows[2] = { type = "dropdown", key = "low",  title = "Lowest note",  values = notes, default = label (low) }
+			rows[3] = { type = "dropdown", key = "high", title = "Highest note", values = notes, default = label (high) }
 		end
-		local rv = LuaDialog.Dialog ("Key Range", {
-			{ type = "label", title = instrument_name .. " plays only:", align = "left" },
-			{ type = "dropdown", key = "low",  title = "Lowest note",  values = notes, default = label (low) },
-			{ type = "dropdown", key = "high", title = "Highest note", values = notes, default = label (high) },
-		}):run ()
+		local rv = LuaDialog.Dialog ("Key Range", rows):run ()
 		if not rv then return nil end
 		return rv["low"], rv["high"]
 	end
