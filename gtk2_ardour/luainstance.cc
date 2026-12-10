@@ -35,6 +35,7 @@
 #include "ardour/disk_writer.h"
 #include "ardour/filesystem_paths.h"
 #include "ardour/plugin_manager.h"
+#include "ardour/plugin_script_bridge.h"
 #include "ardour/route.h"
 #include "ardour/search_paths.h"
 #include "ardour/session.h"
@@ -1544,6 +1545,8 @@ void LuaInstance::set_session (Session* s)
 	}
 	second_connection = Timers::second_connect (sigc::mem_fun(*this, & LuaInstance::every_second));
 	point_one_second_connection = Timers::rapid_connect (sigc::mem_fun(*this, & LuaInstance::every_point_one_seconds));
+	ARDOUR::PluginScriptBridge::Request.connect (_plugin_script_connection, MISSING_INVALIDATOR,
+			std::bind (&LuaInstance::queue_plugin_script_request, this, _1, _2, _3, _4, _5), gui_context ());
 	SetSession (); /* EMIT SIGNAL */
 }
 
@@ -1553,6 +1556,7 @@ LuaInstance::session_going_away ()
 	ENSURE_GUI_THREAD (*this, &LuaInstance::session_going_away);
 	second_connection.disconnect ();
 	point_one_second_connection.disconnect ();
+	_plugin_script_connection.disconnect ();
 
 	(*_lua_clear)();
 	for (int i = 0; i < MAX_LUA_ACTION_SCRIPTS; ++i) {
@@ -1564,6 +1568,91 @@ LuaInstance::session_going_away ()
 	lua_State* L = lua.getState();
 	LuaBindings::set_session (L, _session);
 	lua.collect_garbage ();
+}
+
+void
+LuaInstance::queue_plugin_script_request (uint32_t id, std::string route_id, std::string processor_id, std::string script, std::string args)
+{
+	/* A plug-in usually asks from its own UI callback on this thread. Run the
+	 * script (which may open a modal dialog) from the main loop instead of
+	 * inside the plug-in's call stack.
+	 */
+	Glib::signal_idle ().connect_once (sigc::bind (sigc::mem_fun (*this, &LuaInstance::run_plugin_script_request), id, route_id, processor_id, script, args));
+}
+
+void
+LuaInstance::run_plugin_script_request (uint32_t id, std::string route_id, std::string processor_id, std::string script, std::string args)
+{
+	using ARDOUR::PluginScriptBridge;
+
+	if (!_session) {
+		PluginScriptBridge::reply_error (id, "No session");
+		return;
+	}
+
+	std::string path;
+	Searchpath  spath (lua_search_path ());
+	spath.add_subdirectory_to_paths ("plugin_requests");
+	if (!PluginScriptBridge::valid_script_name (script) || !find_file (spath, script + ".lua", path)) {
+		PluginScriptBridge::reply_error (id, string_compose ("No plugin_requests/%1.lua script found", script));
+		return;
+	}
+
+	std::string code;
+	try {
+		code = Glib::file_get_contents (path);
+	} catch (...) {
+		PluginScriptBridge::reply_error (id, string_compose ("Cannot read %1", path));
+		return;
+	}
+
+	std::shared_ptr<Route>     route = _session->route_by_id (PBD::ID (route_id));
+	std::shared_ptr<Processor> requester;
+	if (route && !processor_id.empty ()) {
+		requester = route->processor_by_id (PBD::ID (processor_id));
+	}
+
+	/* A fresh interpreter per request, set up like the Lua scripting window,
+	 * so that requests cannot interfere with each other or with action scripts.
+	 */
+	const bool sandbox = UIConfiguration::instance ().get_sandbox_all_lua_scripts ();
+	LuaState   ls (true, sandbox);
+	ls.Print.connect (&_lua_print);
+	lua_State* L = ls.getState ();
+	register_classes (L, sandbox);
+	LuaBindings::set_session (L, _session);
+	luabridge::push <PublicEditor *> (L, &PublicEditor::instance ());
+	lua_setglobal (L, "Editor");
+
+	std::string reply;
+	try {
+		if (ls.do_command (code)) {
+			PluginScriptBridge::reply_error (id, string_compose ("Error loading %1", path));
+			return;
+		}
+		luabridge::LuaRef fn = luabridge::getGlobal (L, "plugin_request");
+		if (!fn.isFunction ()) {
+			PluginScriptBridge::reply_error (id, string_compose ("%1 does not define plugin_request ()", path));
+			return;
+		}
+		luabridge::LuaRef rv = fn (route, requester, args);
+		if (rv.isString ()) {
+			reply = rv.cast<std::string> ();
+		}
+	} catch (luabridge::LuaException const& e) {
+		PluginScriptBridge::reply_error (id, e.what ());
+		return;
+	} catch (...) {
+		PluginScriptBridge::reply_error (id, "Lua script failed");
+		return;
+	}
+
+	if (reply.empty ()) {
+		PluginScriptBridge::reply_error (id, "Script returned no reply");
+	} else {
+		PluginScriptBridge::reply (id, reply);
+	}
+	ls.collect_garbage ();
 }
 
 void

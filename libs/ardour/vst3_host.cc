@@ -26,6 +26,7 @@
 #endif
 
 #include "ardour/vst3_host.h"
+#include "ardour/vst3_host_script.h"
 
 #include "pbd/atomic.h"
 
@@ -88,6 +89,8 @@ DEF_CLASS_IID (Presonus::IContextInfoHandler2)
 DEF_CLASS_IID (Presonus::IEditControllerExtra)
 DEF_CLASS_IID (Presonus::ISlaveControllerHandler)
 DEF_CLASS_IID (Presonus::IPlugInViewEmbedding)
+
+DEF_CLASS_IID (ArdourVST3::IHostScriptRequest)
 DEF_CLASS_IID (Presonus::IPlugInViewScaling)
 
 #if SMTG_OS_LINUX

@@ -93,6 +93,8 @@ The server applies port changes immediately after committing the setting.
 - `plugin/get_description`
 - `plugin/set_enabled`
 - `plugin/set_parameter`
+- `plugin/script_request` -- run `plugin_requests/<script>.lua` for a track/plugin slot (same path plug-ins use via `ArdourVST3::IHostScriptRequest`)
+- `plugin/script_poll`
 
 ## Markers and Ranges
 - `markers/list`

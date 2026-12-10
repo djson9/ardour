@@ -8,6 +8,8 @@ def configure(conf):
 def build(bld):
     scripts = bld.path.ant_glob ('*.lua', excl=['^_*'])
     bld.install_files (os.path.join(bld.env['DATADIR'], 'scripts'), scripts)
+    # run on behalf of plug-ins (ARDOUR::PluginScriptBridge), not listed as user scripts
+    bld.install_files (os.path.join(bld.env['DATADIR'], 'scripts', 'plugin_requests'), bld.path.ant_glob ('plugin_requests/*.lua'))
 
 def options(opt):
     pass

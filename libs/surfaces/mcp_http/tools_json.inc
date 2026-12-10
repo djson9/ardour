@@ -2261,6 +2261,64 @@ R"mcp(
       }
     },
     {
+      "name": "plugin_script_request",
+      "title": "Run Plugin Request Script",
+      "description": "Run a host Lua script from the plugin_requests folder of Ardour's Lua script path (e.g. share/scripts/plugin_requests/chord_grid_instrument.lua) for a track, exactly as a plug-in on that track would through the ArdourVST3::IHostScriptRequest extension. The script runs on the GUI thread and may show dialogs. pluginIndex names the requesting plugin slot (as in plugin_get_description). args is a JSON string handed to the script. Waits up to waitMs (default 5000, 0 = return immediately) for the reply; if it is not done yet, collect it later with plugin_script_poll.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pluginIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "script": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,64}$"
+          },
+          "args": {
+            "type": "string",
+            "description": "JSON document passed to the script"
+          },
+          "waitMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 120000
+          }
+        },
+        "required": [
+          "id",
+          "script"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "plugin_script_poll",
+      "title": "Poll Plugin Request Script",
+      "description": "Collect the reply of a plugin_script_request that was still running (e.g. waiting for the user to answer a dialog). Waits up to waitMs (default 5000). A reply can be collected once.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "waitMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 120000
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "plugin_rescan",
       "title": "Rescan Plugins",
       "description": "Rescan installed plugins so newly added AU/VST2/VST3/LV2 plugins are discovered without restarting Ardour. Performs a full rescan by default; pass cacheOnly=true to only reload the existing cache (will not find newly installed plugins). Returns the total discovered plugin count after the scan.",

@@ -176,5 +176,10 @@ private:
 	void every_point_one_seconds ();
 	sigc::connection point_one_second_connection;
 
+	/* ARDOUR::PluginScriptBridge -- plug-ins asking for a host Lua script */
+	void queue_plugin_script_request (uint32_t, std::string, std::string, std::string, std::string);
+	void run_plugin_script_request (uint32_t, std::string, std::string, std::string, std::string);
+	PBD::ScopedConnection _plugin_script_connection;
+
 };
 

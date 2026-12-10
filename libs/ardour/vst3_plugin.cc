@@ -43,7 +43,10 @@
 #include "ardour/audioengine.h"
 #include "ardour/butler.h"
 #include "ardour/debug.h"
+#include "ardour/plugin_insert.h"
+#include "ardour/plugin_script_bridge.h"
 #include "ardour/process_thread.h"
+#include "ardour/route.h"
 #include "ardour/rc_configuration.h"
 #include "ardour/selection.h"
 #include "ardour/session.h"
@@ -1562,6 +1565,8 @@ VST3PI::queryInterface (const TUID _iid, void** obj)
 
 	QUERY_INTERFACE (_iid, obj, IPlugFrame::iid, IPlugFrame)
 
+	QUERY_INTERFACE (_iid, obj, ArdourVST3::IHostScriptRequest::iid, ArdourVST3::IHostScriptRequest)
+
 #if SMTG_OS_LINUX
 	if (FUnknownPrivate::iidEqual (_iid, Linux::IRunLoop::iid)) {
 		return HostApplication::getHostContext()->queryInterface (_iid, obj);
@@ -1941,6 +1946,54 @@ VST3PI::set_owner (SessionObject* o)
 	}
 
 	_in_set_owner.store (false);
+}
+
+/* ****************************************************************************
+ * ArdourVST3::IHostScriptRequest -- let a plug-in run a host Lua script
+ * (share/scripts/plugin_requests/<script>.lua) for the track it is on.
+ */
+
+uint32
+VST3PI::request (FIDString script, const char* json_args)
+{
+	Route* route = dynamic_cast<Route*> (_owner);
+	if (!route || !script) {
+		return 0;
+	}
+
+	/* Tell the script which slot made the request, e.g. so that it can find
+	 * "the instrument after me".
+	 */
+	std::string processor_id;
+	route->foreach_processor ([this, &processor_id] (std::weak_ptr<ARDOUR::Processor> wp) {
+		std::shared_ptr<PluginInsert> pi = std::dynamic_pointer_cast<PluginInsert> (wp.lock ());
+		if (!pi || !processor_id.empty ()) {
+			return;
+		}
+		for (uint32_t n = 0; n < pi->get_count (); ++n) {
+			std::shared_ptr<VST3Plugin> vp = std::dynamic_pointer_cast<VST3Plugin> (pi->plugin (n));
+			if (vp && vp->vst3pi () == this) {
+				processor_id = pi->id ().to_s ();
+				return;
+			}
+		}
+	});
+
+	return PluginScriptBridge::request (route->id ().to_s (), processor_id, script, json_args ? json_args : "");
+}
+
+int32
+VST3PI::poll (uint32 id, char* buf, int32 buf_size)
+{
+	if (!buf || buf_size <= 0) {
+		return -1;
+	}
+	std::string reply;
+	int64_t     len = PluginScriptBridge::poll (id, reply, buf_size);
+	if (len > 0 && len < buf_size) {
+		memcpy (buf, reply.c_str (), reply.size () + 1);
+	}
+	return len > INT32_MAX ? INT32_MAX : (int32) len;
 }
 
 void

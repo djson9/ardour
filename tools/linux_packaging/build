@@ -403,6 +403,9 @@ if test -z "$LIVETRAX"; then
 			fi
 			cp "$x" $LuaScripts
 	done
+	# scripts that plug-ins may run (ARDOUR::PluginScriptBridge)
+	mkdir -p $LuaScripts/plugin_requests
+	cp $BUILD_ROOT/../share/scripts/plugin_requests/*.lua $LuaScripts/plugin_requests/
 fi
 
 # recursively copy web-surface html/js

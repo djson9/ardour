@@ -51,6 +51,7 @@
 #include "ardour/monitor_control.h"
 #include "ardour/io.h"
 #include "ardour/port.h"
+#include "ardour/plugin_script_bridge.h"
 #include "ardour/amp.h"
 #include "ardour/audio_track.h"
 #include "ardour/audio_backend.h"
@@ -8304,6 +8305,72 @@ MCPHttpServer::dispatch_jsonrpc (const std::string& payload) const
 				return jsonrpc_error (id, -32000, "UI history operation timed out");
 			}
 			return reply->response;
+		}
+
+		if (tool_name == "plugin/script_request" || tool_name == "plugin/script_poll") {
+			/* Lua scripts run on the GUI thread (see LuaInstance); this thread
+			 * only queues the request and polls for the reply.
+			 */
+			uint32_t request_id = 0;
+			if (tool_name == "plugin/script_request") {
+				const std::string route_id     = root.get<std::string> ("params.arguments.id", "");
+				const int         plugin_index = root.get<int> ("params.arguments.pluginIndex", -1);
+				const std::string script       = root.get<std::string> ("params.arguments.script", "");
+				const std::string args         = root.get<std::string> ("params.arguments.args", "");
+
+				if (route_id.empty ()) {
+					return jsonrpc_error (id, -32602, "Missing route id");
+				}
+				if (!ARDOUR::PluginScriptBridge::valid_script_name (script)) {
+					return jsonrpc_error (id, -32602, "Invalid script name (expected [a-z0-9_]+)");
+				}
+				const std::shared_ptr<ARDOUR::Route> route = route_by_mcp_id (_session, route_id);
+				if (!route) {
+					return jsonrpc_error (id, -32602, "Route not found");
+				}
+				std::string processor_id;
+				if (plugin_index >= 0) {
+					std::shared_ptr<ARDOUR::Processor> proc = route->nth_plugin (plugin_index);
+					if (!proc) {
+						return jsonrpc_error (id, -32602, "Plugin not found");
+					}
+					processor_id = proc->id ().to_s ();
+				}
+				request_id = ARDOUR::PluginScriptBridge::request (route->id ().to_s (), processor_id, script, args);
+			} else {
+				request_id = root.get<uint32_t> ("params.arguments.requestId", 0);
+				if (request_id == 0) {
+					return jsonrpc_error (id, -32602, "Missing requestId");
+				}
+			}
+
+			const int wait_ms  = std::max (0, std::min (120000, root.get<int> ("params.arguments.waitMs", 5000)));
+			const auto deadline = std::chrono::steady_clock::now () + std::chrono::milliseconds (wait_ms);
+			std::string reply;
+			int64_t     rv = ARDOUR::PluginScriptBridge::poll (request_id, reply);
+			while (rv == 0 && std::chrono::steady_clock::now () < deadline) {
+				std::this_thread::sleep_for (std::chrono::milliseconds (20));
+				rv = ARDOUR::PluginScriptBridge::poll (request_id, reply);
+			}
+			if (rv < 0) {
+				return jsonrpc_error (id, -32602, "Unknown or already collected requestId");
+			}
+
+			std::ostringstream structured;
+			structured << "{\"requestId\":" << request_id << ",\"done\":" << (rv > 0 ? "true" : "false");
+			if (rv > 0) {
+				bool is_json = false;
+				try {
+					pt::ptree          check;
+					std::istringstream rs (reply);
+					pt::read_json (rs, check);
+					is_json = true;
+				} catch (...) { }
+				structured << ",\"reply\":" << (is_json ? reply : std::string ("\"") + json_escape (reply) + "\"");
+			}
+			structured << "}";
+			const std::string summary = rv > 0 ? "Script finished" : "Script still running; collect the reply with plugin_script_poll";
+			return jsonrpc_result (id, std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"") + json_escape (summary) + "\"}],\"structuredContent\":" + structured.str () + "}");
 		}
 
 		std::string session_tool_response;

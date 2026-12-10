@@ -190,6 +190,7 @@ libardour_sources = [
         'plug_insert_base.cc',
         'plugin.cc',
         'plugin_insert.cc',
+        'plugin_script_bridge.cc',
         'audio_rack.cc',
         'plugin_manager.cc',
         'plugin_scan_result.cc',

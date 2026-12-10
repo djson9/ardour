@@ -31,6 +31,7 @@
 
 #include "ardour/plugin.h"
 #include "ardour/vst3_host.h"
+#include "ardour/vst3_host_script.h"
 
 namespace ARDOUR
 {
@@ -61,6 +62,7 @@ class LIBARDOUR_API VST3PI
 	, public Vst::IUnitHandler
 	, public IPlugFrame
 	, public Presonus::IContextInfoProvider3
+	, public ArdourVST3::IHostScriptRequest
 {
 public:
 	VST3PI (std::shared_ptr<ARDOUR::VST3PluginModule> m, std::string unique_id);
@@ -94,6 +96,10 @@ public:
 	tresult PLUGIN_API setContextInfoString (FIDString, Vst::TChar*) SMTG_OVERRIDE;
 	tresult PLUGIN_API beginEditContextInfoValue (FIDString) SMTG_OVERRIDE;
 	tresult PLUGIN_API endEditContextInfoValue (FIDString) SMTG_OVERRIDE;
+
+	/* ArdourVST3::IHostScriptRequest API */
+	uint32 PLUGIN_API request (FIDString script, const char* json_args) SMTG_OVERRIDE;
+	int32  PLUGIN_API poll (uint32 id, char* buf, int32 buf_size) SMTG_OVERRIDE;
 
 	/* GUI */
 	bool       has_editor () const;
@@ -389,6 +395,7 @@ public:
 	~VST3Plugin ();
 
 	std::string unique_id () const { return get_info ()->unique_id; }
+	Steinberg::VST3PI const* vst3pi () const { return _plug; }
 	const char* name ()      const { return get_info ()->name.c_str (); }
 	const char* label ()     const { return get_info ()->name.c_str (); }
 	const char* maker ()     const { return get_info ()->creator.c_str (); }
