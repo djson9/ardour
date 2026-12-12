@@ -654,11 +654,7 @@ VSTPlugin::describe_parameter (Evoral::Parameter param)
 samplecnt_t
 VSTPlugin::plugin_latency () const
 {
-#if ( defined(__x86_64__) || defined(_M_X64) )
-	return *((int32_t *) (((char *) &_plugin->flags) + 24)); /* initialDelay */
-#else
-	return *((int32_t *) (((char *) &_plugin->flags) + 12)); /* initialDelay */
-#endif
+	return _plugin->initialDelay;
 }
 
 set<Evoral::Parameter>
