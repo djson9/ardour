@@ -5362,10 +5362,13 @@ Route::update_signal_latency (bool apply_to_delayline, bool* delayline_update_ne
 		if (std::shared_ptr<PluginInsert> pi = std::dynamic_pointer_cast<PluginInsert> (*i)) {
 			if (std::shared_ptr<IO> pio = pi->sidechain_input ()) {
 				samplecnt_t lat = l_out + _output_latency;
+				if (pi->active ()) {
+					lat += pi->effective_latency ();
+				}
 				/* Sidechain is really an input (sink),
 				 * but we set playback latency since what matters is how
-				 * long it will take for the data to arrive at the output
-				 * along with the main (input) data to the plugin.
+				 * long it takes data at this input to reach the route
+				 * output, including the insert's own processing latency.
 				 */
 				pio->set_private_port_latencies (lat, true);
 				pio->set_public_port_latencies (lat, true);
