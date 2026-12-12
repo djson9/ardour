@@ -18,7 +18,6 @@
 
 #include "pbd/basename.h"
 #include "pbd/debug.h"
-#include "pbd/dispatch_native_events.h"
 #include "pbd/error.h"
 #include "pbd/event_loop.h"
 #include "pbd/failed_constructor.h"
@@ -30,6 +29,7 @@
 
 #include "ardour/ardour.h"
 #include "ardour/audioengine.h"
+#include "ardour/headless_session.h"
 #include "ardour/filename_extensions.h"
 #include "ardour/filesystem_paths.h"
 #include "ardour/luabindings.h"
@@ -312,11 +312,14 @@ create_session (string dir, string state, uint32_t rate)
 		cerr << "unknown exception.\n";
 		return 0;
 	}
-	PBD::dispatch_pending_native_events ();
-	Glib::usleep (1000000); // allow signal propagation, callback/thread-pool setup
 	if (!s) {
 		return 0;
 	}
+#ifdef __APPLE__
+	ARDOUR::settle_headless_plugin_notifications ();
+#else
+	Glib::usleep (1000000); // allow signal propagation, callback/thread-pool setup
+#endif
 	set_session (s);
 	s->DropReferences.connect_same_thread (session_connections, &unset_session);
 	return s;
@@ -346,11 +349,14 @@ load_session (string dir, string state)
 		cerr << "unknown exception.\n";
 		return 0;
 	}
-	PBD::dispatch_pending_native_events ();
-	Glib::usleep (1000000); // allow signal propagation, callback/thread-pool setup
 	if (!s) {
 		return 0;
 	}
+#ifdef __APPLE__
+	ARDOUR::settle_headless_plugin_notifications ();
+#else
+	Glib::usleep (1000000); // allow signal propagation, callback/thread-pool setup
+#endif
 	set_session (s);
 	s->DropReferences.connect_same_thread (session_connections, &unset_session);
 	return s;

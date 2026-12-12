@@ -22,7 +22,6 @@
 
 
 #include "pbd/debug.h"
-#include "pbd/dispatch_native_events.h"
 #include "pbd/event_loop.h"
 #include "pbd/error.h"
 #include "pbd/failed_constructor.h"
@@ -31,6 +30,7 @@
 #include "pbd/transmitter.h"
 
 #include "ardour/audioengine.h"
+#include "ardour/headless_session.h"
 #include "ardour/filename_extensions.h"
 #include "ardour/lua_api.h"
 #include "ardour/types.h"
@@ -171,12 +171,14 @@ static Session * _load_session (string dir, string state)
 
 	Session* session = new Session (*engine, dir, state);
 	engine->set_session (session);
-	PBD::dispatch_pending_native_events ();
-
+#ifdef __APPLE__
+	ARDOUR::settle_headless_plugin_notifications ();
+#else
 	/* Wait for a few cycle, apply latency compensation, push port info back to backend.
 	 * Theoretically 1 cycle is sufficient, but we can warm up caches, too ..
 	 */
 	ARDOUR::LuaAPI::wait_for_process_callback (4, 1000);
+#endif
 
 	return session;
 }
