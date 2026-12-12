@@ -285,7 +285,8 @@ class LIBARDOUR_API AudioRegion : public Region, public AudioReadable
 
 	std::shared_ptr<ARDOUR::Region> get_single_other_xfade_region (bool start) const;
 
-	void apply_region_fx (BufferSet&, samplepos_t, samplepos_t, samplecnt_t);
+	samplecnt_t read_at_internal (Sample*, Sample*, gain_t*, samplepos_t, samplecnt_t, uint32_t, std::shared_ptr<RegionFxPlugin>&) const;
+	std::shared_ptr<RegionFxPlugin> apply_region_fx (BufferSet&, samplepos_t, samplepos_t, samplecnt_t);
 	void fx_latency_changed (bool no_emit);
 	void fx_tail_changed (bool no_emit);
 

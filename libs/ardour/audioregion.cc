@@ -658,6 +658,28 @@ AudioRegion::read_at (Sample*     buf,
                       samplecnt_t cnt,
                       uint32_t    chan_n) const
 {
+	/* Removing the last effect clears the cache. Do that only after the
+	 * read, cache and effect locks are released, and retry the original
+	 * request without publishing a partially processed cache. Each retry
+	 * removes one failed effect. The output has not been mixed yet. */
+	for (;;) {
+		std::shared_ptr<RegionFxPlugin> failed;
+		const samplecnt_t n = read_at_internal (buf, mixdown_buffer, gain_buffer, pos, cnt, chan_n, failed);
+		if (!failed) {
+			return n;
+		}
+		error << string_compose (_("Region effect '%1' failed on '%2'"), failed->name (), name ()) << endmsg;
+		if (!const_cast<AudioRegion*> (this)->remove_plugin (failed)) {
+			return 0;
+		}
+	}
+}
+
+samplecnt_t
+AudioRegion::read_at_internal (Sample* buf, Sample* mixdown_buffer, gain_t* gain_buffer,
+                               samplepos_t pos, samplecnt_t cnt, uint32_t chan_n,
+                               std::shared_ptr<RegionFxPlugin>& failed) const
+{
 	/* We are reading data from this region into buf (possibly via mixdown_buffer).
 	   The caller has verified that we cover the desired section.
 	*/
@@ -980,7 +1002,10 @@ AudioRegion::read_at (Sample*     buf,
 #ifndef NDEBUG
 			microseconds_t t_start = get_microseconds ();
 #endif
-			const_cast<AudioRegion*>(this)->apply_region_fx (_readcache, offset + suffix, offset + suffix + n_proc, n_proc);
+			failed = const_cast<AudioRegion*> (this)->apply_region_fx (_readcache, offset + suffix, offset + suffix + n_proc, n_proc);
+			if (failed) {
+				return 0;
+			}
 #ifndef NDEBUG
 			if (DEBUG_ENABLED (DEBUG::AudioCacheRefill)) {
 				microseconds_t t_end = get_microseconds ();
@@ -2685,6 +2710,8 @@ AudioRegion::_add_plugin (std::shared_ptr<RegionFxPlugin> rfx, std::shared_ptr<R
 bool
 AudioRegion::remove_plugin (std::shared_ptr<RegionFxPlugin> fx)
 {
+	/* Match read_at's lock order. */
+	PBD::Mutex::Lock cl (_cache_lock);
 	PBD::RWLock::WriterLock lm (_fx_lock);
 	auto i = find (_plugins.begin(), _plugins.end(), fx);
 	if (i == _plugins.end ()) {
@@ -2693,13 +2720,13 @@ AudioRegion::remove_plugin (std::shared_ptr<RegionFxPlugin> fx)
 	_plugins.erase (i);
 
 	if (_plugins.empty ()) {
-		PBD::Mutex::Lock cl (_cache_lock);
 		_cache_start = _cache_end = -1;
 		_cache_tail  = 0;
 		_readcache.clear ();
 	}
 
 	lm.release ();
+	cl.release ();
 
 	fx->drop_references ();
 	fx_latency_changed (true);
@@ -2767,14 +2794,15 @@ AudioRegion::fx_tail_changed (bool no_emit)
 	}
 }
 
-void
+std::shared_ptr<RegionFxPlugin>
 AudioRegion::apply_region_fx (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sample, samplecnt_t n_samples)
 {
 	PBD::RWLock::ReaderLock lm (_fx_lock);
 
 	if (_plugins.empty ()) {
-		return;
+		return {};
 	}
+	std::shared_ptr<RegionFxPlugin> failed;
 
 	ProcessThread* pt = 0;
 	if (!ProcessThread::have_thread_buffers ()) {
@@ -2804,9 +2832,9 @@ AudioRegion::apply_region_fx (BufferSet& bufs, samplepos_t start_sample, samplep
 			pframes_t run = std::min <pframes_t> (remain, block_size);
 			samplepos_t cycle_start = start_sample + offset - latency_offset;
 			if (!rfx->run (bufs, cycle_start, cycle_start + run, position().samples(), run, offset)) {
-				lm.release ();
-				/* this triggers a re-read */
-				const_cast<AudioRegion*>(this)->remove_plugin (rfx);
+				failed = rfx;
+				_fx_pos = -1;
+				_fx_latent_read = false;
 				goto out;
 			}
 			remain -= run;
@@ -2834,6 +2862,7 @@ out:
 		pt->drop_buffers ();
 		delete pt;
 	}
+	return failed;
 }
 
 void
