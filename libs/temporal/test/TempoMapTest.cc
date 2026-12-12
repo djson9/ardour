@@ -77,3 +77,29 @@ TempoMapTest::convertTest()
 }
 
 
+
+void
+TempoMapTest::pluginQuarterNotePosition ()
+{
+	TempoMap map (Tempo (150, 4), Meter (4, 4));
+	TempoPoint const& initial = map.tempo_at (timepos_t (0));
+	for (samplepos_t sample : { -7, 0, 339, 344, 1363, 1368 }) {
+		const superclock_t sc = samples_to_superclock (sample, 48000);
+		CPPUNIT_ASSERT_DOUBLES_EQUAL (sample / 19200.0, initial.quarter_note_position_at (sc), 1e-12);
+	}
+
+	TempoPoint& ramp = map.set_tempo (Tempo (120, 8), BBT_Argument (3, 1, 0));
+	TempoPoint& next = map.set_tempo (Tempo (180, 8), BBT_Argument (5, 1, 0));
+	CPPUNIT_ASSERT (map.set_ramped (ramp, true));
+	CPPUNIT_ASSERT (ramp.actually_ramped ());
+	const double origin = DoubleableBeats (ramp.beats ()).to_double ();
+	CPPUNIT_ASSERT_DOUBLES_EQUAL (origin, ramp.quarter_note_position_at (ramp.sclock ()), 1e-12);
+	for (int k = 1; k < 8; ++k) {
+		const Beats beat = ramp.beats () + Beats (k, 0);
+		const superclock_t sc = ramp.superclock_at (beat);
+		CPPUNIT_ASSERT_DOUBLES_EQUAL (origin + k, ramp.quarter_note_position_at (sc), 1e-6);
+		CPPUNIT_ASSERT (ramp.quarter_note_position_at (sc + 1) > ramp.quarter_note_position_at (sc));
+	}
+	CPPUNIT_ASSERT_DOUBLES_EQUAL (next.quarter_note_position_at (next.sclock ()),
+	                              ramp.quarter_note_position_at (next.sclock ()), 1e-6);
+}

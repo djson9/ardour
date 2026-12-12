@@ -412,6 +412,16 @@ class /*LIBTEMPORAL_API*/ TempoPoint : public Tempo, public tempo_hook, public v
 		return Tempo::operator!= (other) || Point::operator!= (other);
 	}
 
+	/* Hosts can pass a continuous musical position to plugins without first
+	 * rounding the process block boundary to a timeline tick.
+	 */
+	double quarter_note_position_at (superclock_t sc) const {
+		const double elapsed = sc - _sclock;
+		const double spqn = superclocks_per_quarter_note ();
+		const double quarters = actually_ramped () ? std::expm1 (_omega * elapsed) / (_omega * spqn) : elapsed / spqn;
+		return DoubleableBeats (_quarters).to_double () + quarters;
+	}
+
 	LIBTEMPORAL_API Beats quarters_at_sample (samplepos_t sc) const { return quarters_at_superclock (samples_to_superclock (sc, TEMPORAL_SAMPLE_RATE)); }
 	LIBTEMPORAL_API Beats quarters_at_superclock (superclock_t sc) const;
 
