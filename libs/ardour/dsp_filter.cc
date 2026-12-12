@@ -204,6 +204,24 @@ Biquad::run (float* data, const uint32_t n_samples)
 }
 
 void
+BiquadDouble::run (float* data, uint32_t n_samples)
+{
+	double a1, a2, b0, b1, b2;
+	coefficients (a1, a2, b0, b1, b2);
+	double s1 = _s1;
+	double s2 = _s2;
+	for (uint32_t i = 0; i < n_samples; ++i) {
+		const double x = data[i];
+		const double y = fma (b0, x, s1);
+		s1             = fma (b1, x, fma (-a1, y, s2));
+		s2             = fma (b2, x, -a2 * y);
+		data[i]        = static_cast<float> (y);
+	}
+	_s1 = std::isnormal (s1) ? s1 : 0.0;
+	_s2 = std::isnormal (s2) ? s2 : 0.0;
+}
+
+void
 Biquad::configure (double a1, double a2, double b0, double b1, double b2)
 {
 	_a1 = a1;

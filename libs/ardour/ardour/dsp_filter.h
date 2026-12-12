@@ -285,6 +285,21 @@ namespace ARDOUR { namespace DSP {
 			double _b0, _b1, _b2;
 	};
 
+	/** Same filter design as Biquad, with double precision feedback.
+	 * Useful for low cutoffs where float state can dominate the output.
+	 * The signal is rounded to float only when written to the audio buffer.
+	 */
+	class LIBARDOUR_API BiquadDouble : public Biquad {
+	public:
+		explicit BiquadDouble (double samplerate) : Biquad (samplerate), _s1 (0), _s2 (0) {}
+
+		void run (float* data, uint32_t n_samples);
+		void reset () { _s1 = _s2 = 0.0; }
+
+	private:
+		double _s1, _s2;
+	};
+
 	class LIBARDOUR_API SpectrumAnalyzer {
 	public:
 		virtual ~SpectrumAnalyzer () {}
