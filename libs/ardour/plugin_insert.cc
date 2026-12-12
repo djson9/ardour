@@ -3101,7 +3101,7 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	                        node.get_property ("live-kickstart-mix-clock", flag) && flag;
 	_source_input_time = node.get_property ("live-input-time", flag) && flag;
 	_source_upstream_latency = 0;
-	if (_source_input_time && (type == ARDOUR::VST3 || _source_kickstart_mix)) {
+	if (_source_input_time && (type == ARDOUR::VST3 || type == ARDOUR::AudioUnit || _source_kickstart_mix)) {
 		node.get_property ("live-upstream-latency", _source_upstream_latency);
 	}
 

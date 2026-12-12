@@ -1630,8 +1630,8 @@ AUPlugin::get_beat_and_tempo_callback (Float64* outCurrentBeat,
 	DEBUG_TRACE (DEBUG::AudioUnitProcess, "AU calls ardour beat&tempo callback\n");
 
 	if (outCurrentBeat) {
-		DoubleableBeats db (tmap->quarters_at_sample (transport_sample));
-		*outCurrentBeat = db.to_double();
+		const timepos_t now (transport_sample);
+		*outCurrentBeat = tmap->metric_at (now).tempo ().quarter_note_position_at (now.superclocks ());
 	}
 
 	if (outCurrentTempo) {
