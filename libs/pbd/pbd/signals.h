@@ -475,6 +475,13 @@ SignalWithCombiner<Combiner, R(A...)>::operator() (A... a)
 		}
 	}
 
+	/* The map compares stored pointers. An alias with an empty owner lets
+	 * us look up an address without allocating or taking ownership.
+	 */
+	auto find_slot = [this](Connection* c) {
+		return _slots.find (std::shared_ptr<Connection> (std::shared_ptr<Connection> (), c));
+	};
+
 	if constexpr (std::is_void_v<R>) {
 		slot_function_type functor;
 
@@ -491,7 +498,7 @@ SignalWithCombiner<Combiner, R(A...)>::operator() (A... a)
 
 			{
 				PBD::Mutex::Lock lm (_mutex);
-				typename Slots::const_iterator f = std::find_if (_slots.begin(), _slots.end(), [&](typename Slots::value_type const & elem) { return elem.first.get() == c; });
+				typename Slots::const_iterator f = find_slot (c);
 				if (f != _slots.end()) {
 					functor = f->second;
 					still_there = true;
@@ -562,7 +569,7 @@ SignalWithCombiner<Combiner, R(A...)>::operator() (A... a)
 
 			{
 				PBD::Mutex::Lock lm (_mutex);
-				typename Slots::const_iterator f = std::find_if (_slots.begin(), _slots.end(), [&](typename Slots::value_type const & elem) { return elem.first.get() == c; });
+				typename Slots::const_iterator f = find_slot (c);
 
 				if (f != _slots.end()) {
 					functor = f->second;

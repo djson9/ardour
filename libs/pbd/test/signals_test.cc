@@ -84,3 +84,49 @@ SignalsTest::testScopedConnectionList ()
 
 	CPPUNIT_ASSERT_EQUAL (1, N);
 }
+
+void
+SignalsTest::testDisconnectDuringEmission ()
+{
+	PBD::Signal<void()> signal;
+	PBD::ScopedConnection first, second;
+	unsigned calls = 0;
+	/* Whichever slot is visited first removes the other from the snapshot. */
+	signal.connect_same_thread (first, [&] {
+		++calls;
+		second.disconnect ();
+	});
+	signal.connect_same_thread (second, [&] {
+		++calls;
+		first.disconnect ();
+	});
+	signal ();
+	CPPUNIT_ASSERT_EQUAL (1u, calls);
+	signal ();
+	CPPUNIT_ASSERT_EQUAL (2u, calls);
+}
+
+void
+SignalsTest::testDisconnectDuringNonVoidEmission ()
+{
+	PBD::Signal<int()> signal;
+	PBD::ScopedConnection first, second;
+	unsigned calls = 0;
+	int winner = 0;
+	signal.connect_same_thread (first, [&] {
+		++calls;
+		second.disconnect ();
+		winner = 1;
+		return winner;
+	});
+	signal.connect_same_thread (second, [&] {
+		++calls;
+		first.disconnect ();
+		winner = 2;
+		return winner;
+	});
+	auto result = signal ();
+	CPPUNIT_ASSERT_EQUAL (1u, calls);
+	CPPUNIT_ASSERT (result);
+	CPPUNIT_ASSERT_EQUAL (winner, *result);
+}
