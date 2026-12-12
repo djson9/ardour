@@ -78,6 +78,7 @@ struct ExportSettings
 		return _bwf ? "true" : "false";
 	}
 
+	std::string route_folder;
 	int _samplerate;
 	ExportFormatBase::SampleFormat _sample_format;
 	bool _normalize;
@@ -89,8 +90,6 @@ static int export_session (Session *session,
 		ExportSettings const& settings)
 {
 	ExportTimespanPtr tsp = session->get_export_handler()->add_timespan();
-	std::shared_ptr<ExportChannelConfiguration> ccp = session->get_export_handler()->add_channel_config();
-	std::shared_ptr<ARDOUR::ExportFilename> fnp = session->get_export_handler()->add_filename();
 	std::shared_ptr<ARDOUR::BroadcastInfo> b;
 
 	XMLTree tree;
@@ -137,51 +136,77 @@ static int export_session (Session *session,
 	tsp->set_range (start, end);
 	tsp->set_range_id ("session");
 
-	/* add master outs as default */
-	IO* master_out = session->master_out()->output().get();
-	if (!master_out) {
-		PBD::warning << _("Export Util: No Master Out Ports to Connect for Audio Export") << endmsg;
-		return -1;
-	}
-
-	for (uint32_t n = 0; n < master_out->n_ports().n_audio(); ++n) {
-		PortExportChannel * channel = new PortExportChannel ();
-		channel->add_port (master_out->audio (n));
-		ExportChannelPtr chan_ptr (channel);
-		ccp->register_channel (chan_ptr);
-	}
-
-	/* output filename */
-	if (outfile.empty ()) {
-		tsp->set_name ("session");
-	} else {
-		std::string dirname = Glib::path_get_dirname (outfile);
-		std::string basename = Glib::path_get_basename (outfile);
-
-		if (basename.size() > 4 && !basename.compare (basename.size() - 4, 4, ".wav")) {
-			basename = PBD::basename_nosuffix (basename);
-		}
-
-		fnp->set_folder(dirname);
-		tsp->set_name (basename);
-	}
-
 	/* set broadcast info */
 	if (settings._bwf) {
 		b.reset (new BroadcastInfo);
 		b->set_from_session (*session, tsp->get_start ());
 	}
 
-	cout << "* Writing " << Glib::build_filename (fnp->get_folder(), tsp->name() + ".wav") << endl;
+	auto register_outputs = [] (std::shared_ptr<ExportChannelConfiguration> config, std::shared_ptr<IO> io) {
+		for (uint32_t n = 0; n < io->n_ports().n_audio(); ++n) {
+			auto* channel = new PortExportChannel ();
+			channel->add_port (io->audio (n));
+			config->register_channel (ExportChannelPtr (channel));
+		}
+	};
+	fmp->set_soundcloud_upload (false);
+	if (settings.route_folder.empty ()) {
+		std::shared_ptr<IO> outputs = session->master_out ()->output ();
+		if (!outputs || !outputs->n_ports ().n_audio ()) {
+			return -1;
+		}
+		auto ccp = session->get_export_handler ()->add_channel_config ();
+		auto fnp = session->get_export_handler ()->add_filename ();
+		/* output filename */
+		if (outfile.empty ()) {
+			tsp->set_name ("session");
+		} else {
+			std::string dirname = Glib::path_get_dirname (outfile);
+			std::string basename = Glib::path_get_basename (outfile);
 
+			if (basename.size() > 4 && !basename.compare (basename.size() - 4, 4, ".wav")) {
+				basename = PBD::basename_nosuffix (basename);
+			}
 
-	/* output */
-	fnp->set_timespan(tsp);
-	fnp->include_label = false;
-
-	/* do audio export */
-	fmp->set_soundcloud_upload(false);
-	session->get_export_handler()->add_export_config (tsp, ccp, fmp, fnp, b);
+			fnp->set_folder(dirname);
+			tsp->set_name (basename);
+		}
+		register_outputs (ccp, outputs);
+		fnp->set_timespan (tsp);
+		fnp->include_label = false;
+		cout << "* Writing " << Glib::build_filename (fnp->get_folder (), tsp->name () + ".wav") << endl;
+		session->get_export_handler ()->add_export_config (tsp, ccp, fmp, fnp, b);
+	} else {
+		if (!Glib::file_test (settings.route_folder, Glib::FILE_TEST_IS_DIR)) {
+			cerr << "The route output directory must exist" << endl;
+			return -1;
+		}
+		// Each post-fader output is tapped in the same engine pass. Keep the
+		// complete routing graph live, including sidechains and master effects.
+		auto routes = session->get_routes ();
+		for (auto const& route : *routes) {
+			auto outputs = route->output ();
+			if (route->is_auditioner () || route->is_monitor () || !outputs || !outputs->n_ports ().n_audio ()) {
+				continue;
+			}
+			auto config = session->get_export_handler ()->add_channel_config ();
+			auto name = session->get_export_handler ()->add_filename ();
+			const std::string label = "route-" + route->id ().to_s ();
+			if (Glib::file_test (Glib::build_filename (settings.route_folder, label + ".wav"), Glib::FILE_TEST_EXISTS)) {
+				cerr << "Route export already exists: " << label << endl;
+				return -1;
+			}
+			register_outputs (config, outputs);
+			name->set_folder (settings.route_folder);
+			name->set_timespan (tsp);
+			config->set_name (label);
+			name->set_channel_config (config);
+			name->include_channel_config = true;
+			name->include_timespan = false;
+			session->get_export_handler ()->add_export_config (tsp, config, fmp, name, b);
+			cout << "* " << label << ".wav: " << route->name () << endl;
+		}
+	}
 
 	if (0 != session->get_export_handler()->do_export()) {
 		return -1;
@@ -226,6 +251,7 @@ static void usage () {
   -h, --help                 display this help and exit\n\
   -n, --normalize            normalize signal level (to 0dBFS)\n\
   -o, --output  <file>       export output file name\n\
+  -r, --route-dir <dir>    export each audio route output in a single pass\n\
   -s, --samplerate <rate>    samplerate to use\n\
   -V, --version              print version information and exit\n\
 \n");
@@ -248,7 +274,7 @@ int main (int argc, char* argv[])
 	ExportSettings settings;
 	std::string outfile;
 
-	const char *optstring = "b:Bhno:s:V";
+	const char *optstring = "b:Bhno:r:s:V";
 
 	const struct option longopts[] = {
 		{ "bitdepth",   1, 0, 'b' },
@@ -256,8 +282,10 @@ int main (int argc, char* argv[])
 		{ "help",       0, 0, 'h' },
 		{ "normalize",  0, 0, 'n' },
 		{ "output",     1, 0, 'o' },
+		{ "route-dir",  1, 0, 'r' },
 		{ "samplerate", 1, 0, 's' },
 		{ "version",    0, 0, 'V' },
+		{ 0, 0, 0, 0 },
 	};
 
 	int c = 0;
@@ -300,6 +328,10 @@ int main (int argc, char* argv[])
 				outfile = optarg;
 				break;
 
+			case 'r':
+				settings.route_folder = optarg;
+				break;
+
 			case 's':
 				{
 					const int sr = atoi (optarg);
@@ -333,19 +365,29 @@ int main (int argc, char* argv[])
 		::exit (EXIT_FAILURE);
 	}
 
+	if (!outfile.empty () && !settings.route_folder.empty ()) {
+		cerr << "Choose either --output or --route-dir" << endl;
+		return EXIT_FAILURE;
+	}
+
 	SessionUtils::init(false);
 	Session* s = 0;
 
 	s = SessionUtils::load_session (argv[optind], argv[optind+1]);
 
+	if (!s) {
+		SessionUtils::cleanup ();
+		return EXIT_FAILURE;
+	}
+
 	if (settings._samplerate == 0) {
 		settings._samplerate = s->nominal_sample_rate ();
 	}
 
-	export_session (s, outfile, settings);
+	int rc = export_session (s, outfile, settings);
 
 	SessionUtils::unload_session(s);
 	SessionUtils::cleanup();
 
-	return 0;
+	return rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
