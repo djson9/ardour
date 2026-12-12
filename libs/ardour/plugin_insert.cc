@@ -921,6 +921,13 @@ PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral
 		const samplepos_t b = (*right)->when.samples ();
 		const double low = (*left)->value;
 		const double high = (*right)->value;
+		/* Source anchors can fall between samples and between ticks.
+		 * Evaluate the line from their exact positions. */
+		const double origin = (*left)->when.superclocks ();
+		const double span = (*right)->when.superclocks () - origin;
+		auto line = [&] (samplepos_t point) {
+			return low + (high - low) * (Temporal::samples_to_superclock (point, _session.sample_rate ()) - origin) / span;
+		};
 		if (b < start) {
 			initial = high;
 			continue;
@@ -932,7 +939,7 @@ PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral
 			: std::max (minimum_interval, b - a);
 		if (!seeded) {
 			const samplepos_t last = start <= a ? a : a + ((start - a - 1) / interval) * interval;
-			initial = b > a ? low + (high - low) * (last - a) / (b - a) : low;
+			initial = span > 0 ? line (last) : low;
 			/* A locate needs the most recent source value. Ordinary
 			 * contiguous callbacks keep that value in the VST3 shadow
 			 * state, which suppresses an identical offset-zero point. */
@@ -949,7 +956,7 @@ PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral
 		const samplecnt_t elapsed = std::max<samplecnt_t> (0, start - a);
 		const samplecnt_t first = std::max<samplecnt_t> (1, (elapsed + interval - 1) / interval);
 		for (samplepos_t point = a + first * interval; point < std::min (end, b); point += interval) {
-			const float value = low + (high - low) * (point - a) / (b - a);
+			const float value = line (point);
 			for (auto const& plugin : _plugins) {
 				plugin->set_parameter (list.parameter ().id (), value, point - start);
 			}
