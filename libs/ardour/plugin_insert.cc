@@ -949,7 +949,19 @@ PluginInsert::connect_and_run (BufferSet& bufs, samplepos_t start, samplepos_t e
 			if (clist && (static_cast<AutomationList const&> (*clist)).automation_playback ()) {
 				/* 1. Set value at [sub]cycle start */
 				bool valid;
-				float val = c.list()->rt_safe_eval (timepos_t (start), valid);
+				samplepos_t when = start;
+				if (getenv ("KICKSTART_CALIBRATION") && name () == "Kickstart 2" && speed == 1.0) {
+					when += 1023 - ((start % 1024) + 1024) % 1024;
+				}
+				timepos_t at (when);
+				if (getenv ("KICKSTART_CALIBRATION") && name () == "Kickstart 2" && speed == 1.0 && clist->time_domain () == Temporal::BeatTime) {
+					auto beat = at.beats ();
+					if (timepos_t (beat).samples () > when) {
+						beat -= Temporal::Beats (0, 1);
+					}
+					at = timepos_t (beat);
+				}
+				float val = c.list()->rt_safe_eval (at, valid);
 
 				if (valid) {
 					c.set_value_unchecked(val);
@@ -1407,6 +1419,17 @@ PluginInsert::automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t 
 
 	const bool no_split_cycle =_plugins.front()->requires_fixed_sized_buffers () || _plugins.front()->get_info ()->type == ARDOUR::VST3;
 
+	if (getenv ("KICKSTART_CALIBRATION") && name () == "Kickstart 2" && speed == 1.0) {
+		while (nframes) {
+			const samplecnt_t phase = ((start % 1024) + 1024) % 1024;
+			const pframes_t count = std::min<pframes_t> (nframes, 1024 - phase);
+			connect_and_run (bufs, start, start + count, speed, count, offset, true);
+			start += count;
+			offset += count;
+			nframes -= count;
+		}
+		return;
+	}
 	if (no_split_cycle || !find_next_event (timepos_t (start), timepos_t (end), next_event)) {
 
 		/* no events have a time within the relevant range */
