@@ -316,6 +316,7 @@ private:
 	bool _custom_cfg;
 	bool _maps_from_state;
 	bool _source_kickstart_mix;
+	int16_t _source_vst3_automation_port;
 
 	Match private_can_support_io_configuration (ChanCount const &, ChanCount &) const;
 	Match internal_can_support_io_configuration (ChanCount const &, ChanCount &) const;
@@ -359,6 +360,7 @@ private:
 	ChanMapping _thru_map; // out-idx <=  in-idx
 
 	AutomationControl* source_kickstart_mix_control () const;
+	bool deliver_source_vst3_automation (AutomationControl&, Evoral::ControlList const&, samplepos_t, samplepos_t);
 	void automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t end, double speed, pframes_t nframes);
 	void connect_and_run (BufferSet& bufs, samplepos_t start, samplecnt_t end, double speed, pframes_t nframes, samplecnt_t offset, bool with_auto);
 	void bypass (BufferSet& bufs, pframes_t nframes);

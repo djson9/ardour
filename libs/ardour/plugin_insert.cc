@@ -69,6 +69,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _custom_cfg (false)
 	, _maps_from_state (false)
 	, _source_kickstart_mix (false)
+	, _source_vst3_automation_port (-1)
 	, _latency_changed (false)
 	, _bypass_port (UINT32_MAX)
 	, _inverted_bypass_enable (false)
@@ -889,6 +890,83 @@ PluginInsert::inplace_silence_unconnected (BufferSet& bufs, const PinMappings& o
 	}
 }
 
+/* Preserve the imported linear anchors. The source bridges each linear
+ * segment using at least 200 frames and roughly 0.001 of its normalized
+ * range per point. It always sends the exact endpoint.
+ * VST3 receives the points inside the actual process callback, with their
+ * offsets. Keep the host's audio buffering and all other controls intact. */
+bool
+PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral::ControlList const& list,
+                                             samplepos_t start, samplepos_t end)
+{
+	const auto& descriptor = control.desc ();
+	if (end <= start || list.interpolation () != Evoral::ControlList::Linear ||
+	    descriptor.lower != 0.f || descriptor.upper != 1.f || descriptor.rangesteps > 1 ||
+	    Temporal::TempoMap::use ()->n_tempos () != 1) {
+		return false;
+	}
+
+	PBD::RWLock::ReaderLock lock (list.lock (), PBD::RWLock::TryLock);
+	if (!lock.locked () || list.empty ()) {
+		return false;
+	}
+
+	const samplecnt_t minimum_interval = 200;
+	auto left = list.begin ();
+	float initial = (*left)->value;
+	bool seeded = false;
+
+	for (auto right = std::next (left); right != list.end (); left = right++) {
+		const samplepos_t a = (*left)->when.samples ();
+		const samplepos_t b = (*right)->when.samples ();
+		const double low = (*left)->value;
+		const double high = (*right)->value;
+		if (b < start) {
+			initial = high;
+			continue;
+		}
+		const double delta = std::abs (high - low);
+		const double minimum_change = 0.001;
+		const samplecnt_t interval = delta > minimum_change
+			? std::max (minimum_interval, static_cast<samplecnt_t> ((b - a) * minimum_change / delta))
+			: std::max (minimum_interval, b - a);
+		if (!seeded) {
+			const samplepos_t last = start <= a ? a : a + ((start - a - 1) / interval) * interval;
+			initial = b > a ? low + (high - low) * (last - a) / (b - a) : low;
+			/* A locate needs the most recent source value. Ordinary
+			 * contiguous callbacks keep that value in the VST3 shadow
+			 * state, which suppresses an identical offset-zero point. */
+			control.set_value_unchecked (initial);
+			seeded = true;
+		}
+		if (a >= end) {
+			break;
+		}
+		if (low == high) {
+			continue;
+		}
+
+		const samplecnt_t elapsed = std::max<samplecnt_t> (0, start - a);
+		const samplecnt_t first = std::max<samplecnt_t> (1, (elapsed + interval - 1) / interval);
+		for (samplepos_t point = a + first * interval; point < std::min (end, b); point += interval) {
+			const float value = low + (high - low) * (point - a) / (b - a);
+			for (auto const& plugin : _plugins) {
+				plugin->set_parameter (list.parameter ().id (), value, point - start);
+			}
+		}
+		if (b < end) {
+			for (auto const& plugin : _plugins) {
+				plugin->set_parameter (list.parameter ().id (), high, b - start);
+			}
+		}
+	}
+
+	if (!seeded) {
+		control.set_value_unchecked (initial);
+	}
+	return true;
+}
+
 void
 PluginInsert::connect_and_run (BufferSet& bufs, samplepos_t start, samplepos_t end, double speed, pframes_t nframes, samplecnt_t offset, bool with_auto)
 {
@@ -948,6 +1026,12 @@ PluginInsert::connect_and_run (BufferSet& bufs, samplepos_t start, samplepos_t e
 			std::shared_ptr<const Evoral::ControlList> clist (c.list());
 			/* we still need to check for Touch and Latch */
 			if (clist && (static_cast<AutomationList const&> (*clist)).automation_playback ()) {
+				if (_source_vst3_automation_port >= 0 && speed == 1.0 &&
+				    !_session.get_play_loop () && clist->parameter ().type () == PluginAutomation &&
+				    clist->parameter ().id () == static_cast<uint32_t> (_source_vst3_automation_port) &&
+				    deliver_source_vst3_automation (c, *clist, start, end)) {
+					continue;
+				}
 				/* 1. Set value at [sub]cycle start */
 				bool valid;
 				float val = c.list()->rt_safe_eval (timepos_t (start), valid);
@@ -2726,6 +2810,9 @@ PluginInsert::state () const
 	if (_source_kickstart_mix) {
 		node.set_property ("live-kickstart-mix-clock", true);
 	}
+	if (_source_vst3_automation_port >= 0) {
+		node.set_property ("live-vst3-automation-port", _source_vst3_automation_port);
+	}
 
 	/* remember actual i/o configuration (for later placeholder
 	 * in case the plugin goes missing) */
@@ -2778,6 +2865,13 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	_source_kickstart_mix = false;
 	if (type == ARDOUR::MacVST && unique_id == "1129204530") {
 		node.get_property ("live-kickstart-mix-clock", _source_kickstart_mix);
+	}
+
+	_source_vst3_automation_port = -1;
+	int32_t source_port;
+	if (type == ARDOUR::VST3 && node.get_property ("live-vst3-automation-port", source_port) &&
+	    source_port >= 0 && source_port <= INT16_MAX) {
+		_source_vst3_automation_port = source_port;
 	}
 
 	bool any_vst = false;
