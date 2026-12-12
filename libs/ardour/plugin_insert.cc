@@ -891,8 +891,8 @@ PluginInsert::inplace_silence_unconnected (BufferSet& bufs, const PinMappings& o
 }
 
 /* Preserve the imported linear anchors. The source bridges each linear
- * segment using at least 200 frames and roughly 0.001 of its normalized
- * range per point. It always sends the exact endpoint.
+ * segment using at least 200 frames and 0.001 of the parameter's range
+ * per point. It always sends the exact endpoint.
  * VST3 receives the points inside the actual process callback, with their
  * offsets. Keep the host's audio buffering and all other controls intact. */
 bool
@@ -900,8 +900,9 @@ PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral
                                              samplepos_t start, samplepos_t end)
 {
 	const auto& descriptor = control.desc ();
+	const double range = descriptor.upper - descriptor.lower;
 	if (end <= start || list.interpolation () != Evoral::ControlList::Linear ||
-	    descriptor.lower != 0.f || descriptor.upper != 1.f || descriptor.rangesteps > 1 ||
+	    range <= 0 || descriptor.rangesteps > 1 ||
 	    Temporal::TempoMap::use ()->n_tempos () != 1) {
 		return false;
 	}
@@ -933,7 +934,7 @@ PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral
 			continue;
 		}
 		const double delta = std::abs (high - low);
-		const double minimum_change = 0.001;
+		const double minimum_change = 0.001 * range;
 		const samplecnt_t interval = delta > minimum_change
 			? std::max (minimum_interval, static_cast<samplecnt_t> ((b - a) * minimum_change / delta))
 			: std::max (minimum_interval, b - a);
