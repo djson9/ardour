@@ -69,6 +69,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _custom_cfg (false)
 	, _maps_from_state (false)
 	, _source_kickstart_mix (false)
+	, _source_input_time (false)
 	, _source_vst3_automation_port (-1)
 	, _latency_changed (false)
 	, _bypass_port (UINT32_MAX)
@@ -1420,6 +1421,17 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 		// collect sidechain input for complete cycle (!)
 		// TODO we need delaylines here for latency compensation
 		_sidechain->run (bufs, start_sample, end_sample, speed, nframes, true);
+	}
+
+	if (_source_input_time && speed >= 0) {
+		/* The source host runs a plug-in on the clock of its input: a note,
+		 * an automation point and the transport position for one timeline
+		 * sample arrive together. The route has already moved this insert
+		 * earlier by its own latency, which separates them.
+		 */
+		const samplecnt_t latency = effective_latency ();
+		start_sample += latency;
+		end_sample += latency;
 	}
 
 	int canderef (1);
@@ -2818,6 +2830,9 @@ PluginInsert::state () const
 	if (_source_kickstart_mix) {
 		node.set_property ("live-kickstart-mix-clock", true);
 	}
+	if (_source_input_time) {
+		node.set_property ("live-input-time", true);
+	}
 	if (_source_vst3_automation_port >= 0) {
 		node.set_property ("live-vst3-automation-port", _source_vst3_automation_port);
 	}
@@ -2870,10 +2885,10 @@ PluginInsert::set_state(const XMLNode& node, int version)
 		return -1;
 	}
 
-	_source_kickstart_mix = false;
-	if (type == ARDOUR::MacVST && unique_id == "1129204530") {
-		node.get_property ("live-kickstart-mix-clock", _source_kickstart_mix);
-	}
+	bool flag = false;
+	_source_kickstart_mix = type == ARDOUR::MacVST && unique_id == "1129204530" &&
+	                        node.get_property ("live-kickstart-mix-clock", flag) && flag;
+	_source_input_time = node.get_property ("live-input-time", flag) && flag;
 
 	_source_vst3_automation_port = -1;
 	int32_t source_port;

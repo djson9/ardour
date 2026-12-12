@@ -315,7 +315,8 @@ private:
 	bool _strict_io;
 	bool _custom_cfg;
 	bool _maps_from_state;
-	bool _source_kickstart_mix;
+	bool _source_kickstart_mix : 1;
+	bool _source_input_time : 1;
 	int16_t _source_vst3_automation_port;
 
 	Match private_can_support_io_configuration (ChanCount const &, ChanCount &) const;
