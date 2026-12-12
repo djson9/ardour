@@ -40,6 +40,9 @@
 #include "ardour/event_type_map.h"
 #include "ardour/ladspa_plugin.h"
 #include "ardour/luaproc.h"
+#ifdef VST3_SUPPORT
+#include "ardour/vst3_plugin.h"
+#endif
 #include "ardour/lv2_plugin.h"
 #include "ardour/plugin.h"
 #include "ardour/plugin_insert.h"
@@ -61,6 +64,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _sc_playback_latency (0)
 	, _sc_capture_latency (0)
 	, _plugin_signal_latency (0)
+	, _source_upstream_latency (0)
 	, _signal_analysis_collect_nsamples (0)
 	, _signal_analysis_collect_nsamples_max (0)
 	, _configured (false)
@@ -70,7 +74,8 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _maps_from_state (false)
 	, _source_kickstart_mix (false)
 	, _source_input_time (false)
-	, _source_vst3_automation_port (-1)
+	, _source_ramp_automation (false)
+	, _source_automation_port (-1)
 	, _latency_changed (false)
 	, _bypass_port (UINT32_MAX)
 	, _inverted_bypass_enable (false)
@@ -895,10 +900,11 @@ PluginInsert::inplace_silence_unconnected (BufferSet& bufs, const PinMappings& o
  * segment using at least 200 frames and 0.001 of the parameter's range
  * per point. It always sends the exact endpoint.
  * VST3 receives the points inside the actual process callback, with their
- * offsets. Keep the host's audio buffering and all other controls intact. */
+ * offsets. A block-rate control instead gets the last point strictly
+ * before the end of the block, even if the process cycle was split. */
 bool
-PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral::ControlList const& list,
-                                             samplepos_t start, samplepos_t end)
+PluginInsert::deliver_source_automation (AutomationControl& control, Evoral::ControlList const& list,
+                                        samplepos_t start, samplepos_t end, bool send_queue)
 {
 	const auto& descriptor = control.desc ();
 	const double range = descriptor.upper - descriptor.lower;
@@ -913,39 +919,68 @@ PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral
 		return false;
 	}
 
+	const samplepos_t boundary = send_queue ? start : end;
 	const samplecnt_t minimum_interval = 200;
+	const double ticks = Temporal::superclock_ticks_per_second () / (double) _session.sample_rate ();
 	auto left = list.begin ();
-	float initial = (*left)->value;
+	double initial = (*left)->value;
 	bool seeded = false;
 
+	/* Retain the precision of the physical parameter through the VST3
+	 * controller's normalisation. Other hosts still use their native
+	 * parameter type and block-rate automation uses the regular control. */
+	const uint32_t port = list.parameter ().id ();
+	auto send_point = [&] (double value, sampleoffset_t offset) {
+		for (auto const& plugin : _plugins) {
+#ifdef VST3_SUPPORT
+			if (VST3Plugin* vst = dynamic_cast<VST3Plugin*> (plugin.get ())) {
+				vst->set_plain_parameter (port, value, offset);
+				continue;
+			}
+#endif
+			plugin->set_parameter (port, value, offset);
+		}
+	};
+	auto seed = [&] () {
+		PluginControl* pc = send_queue ? dynamic_cast<PluginControl*> (&control) : nullptr;
+		if (pc) {
+			send_point (initial, 0);
+			pc->catch_up_with_external_value (initial);
+		} else {
+			control.set_value_unchecked (initial);
+		}
+	};
+
 	for (auto right = std::next (left); right != list.end (); left = right++) {
-		const samplepos_t a = (*left)->when.samples ();
-		const samplepos_t b = (*right)->when.samples ();
+		const samplepos_t a = std::ceil ((*left)->when.superclocks () / ticks);
+		const samplepos_t b = std::ceil ((*right)->when.superclocks () / ticks);
 		const double low = (*left)->value;
 		const double high = (*right)->value;
-		/* Source anchors can fall between samples and between ticks.
-		 * Evaluate the line from their exact positions. */
-		const double origin = (*left)->when.superclocks ();
-		const double span = (*right)->when.superclocks () - origin;
+		/* Source ramps begin at the first sample on or after the knot,
+		 * with slope and spacing determined by the unrounded span. */
+		const double span = ((*right)->when.superclocks () - (*left)->when.superclocks ()) / ticks;
 		auto line = [&] (samplepos_t point) {
-			return low + (high - low) * (Temporal::samples_to_superclock (point, _session.sample_rate ()) - origin) / span;
+			return low + (high - low) * (point - a) / span;
 		};
-		if (b < start) {
+		if (b < boundary) {
 			initial = high;
 			continue;
 		}
 		const double delta = std::abs (high - low);
 		const double minimum_change = 0.001 * range;
 		const samplecnt_t interval = delta > minimum_change
-			? std::max (minimum_interval, static_cast<samplecnt_t> ((b - a) * minimum_change / delta))
+			? std::max (minimum_interval, static_cast<samplecnt_t> (span * minimum_change / delta))
 			: std::max (minimum_interval, b - a);
 		if (!seeded) {
-			const samplepos_t last = start <= a ? a : a + ((start - a - 1) / interval) * interval;
+			const samplepos_t last = boundary <= a ? a : a + ((boundary - a - 1) / interval) * interval;
 			initial = span > 0 ? line (last) : low;
 			/* A locate needs the most recent source value. Ordinary
 			 * contiguous callbacks keep that value in the VST3 shadow
 			 * state, which suppresses an identical offset-zero point. */
-			control.set_value_unchecked (initial);
+			seed ();
+			if (!send_queue) {
+				return true;
+			}
 			seeded = true;
 		}
 		if (a >= end) {
@@ -958,20 +993,15 @@ PluginInsert::deliver_source_vst3_automation (AutomationControl& control, Evoral
 		const samplecnt_t elapsed = std::max<samplecnt_t> (0, start - a);
 		const samplecnt_t first = std::max<samplecnt_t> (1, (elapsed + interval - 1) / interval);
 		for (samplepos_t point = a + first * interval; point < std::min (end, b); point += interval) {
-			const float value = line (point);
-			for (auto const& plugin : _plugins) {
-				plugin->set_parameter (list.parameter ().id (), value, point - start);
-			}
+			send_point (line (point), point - start);
 		}
 		if (b < end) {
-			for (auto const& plugin : _plugins) {
-				plugin->set_parameter (list.parameter ().id (), high, b - start);
-			}
+			send_point (high, b - start);
 		}
 	}
 
 	if (!seeded) {
-		control.set_value_unchecked (initial);
+		seed ();
 	}
 	return true;
 }
@@ -1035,16 +1065,14 @@ PluginInsert::connect_and_run (BufferSet& bufs, samplepos_t start, samplepos_t e
 			std::shared_ptr<const Evoral::ControlList> clist (c.list());
 			/* we still need to check for Touch and Latch */
 			if (clist && (static_cast<AutomationList const&> (*clist)).automation_playback ()) {
-				if (_source_vst3_automation_port >= 0 && speed == 1.0 &&
+				if (!_source_ramp_automation && _source_automation_port >= 0 && speed == 1.0 &&
 				    !_session.get_play_loop () && clist->parameter ().type () == PluginAutomation &&
-				    clist->parameter ().id () == static_cast<uint32_t> (_source_vst3_automation_port) &&
-				    deliver_source_vst3_automation (c, *clist, start, end)) {
+				    clist->parameter ().id () == static_cast<uint32_t> (_source_automation_port) &&
+				    deliver_source_automation (c, *clist, start, end, true)) {
 					continue;
 				}
-				/* 1. Set value at [sub]cycle start */
 				bool valid;
 				float val = c.list()->rt_safe_eval (timepos_t (start), valid);
-
 				if (valid) {
 					c.set_value_unchecked(val);
 				}
@@ -1101,6 +1129,16 @@ PluginInsert::connect_and_run (BufferSet& bufs, samplepos_t start, samplepos_t e
 			}
 		}
 		_signal_analysis_collect_nsamples += nframes;
+	}
+
+	/* The source host runs a group's effect on the same transport as
+	 * its children. Its input and automation both arrive late by the
+	 * longest path feeding it. Shift only the process context, after
+	 * evaluating automation, for all pin mappings including in-place.
+	 */
+	if (_source_upstream_latency && speed >= 0) {
+		start += _source_upstream_latency;
+		end   += _source_upstream_latency;
 	}
 
 	if (has_midi_bypass () && _delaybuffers.delay () > 0) {
@@ -1494,26 +1532,96 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 	 */
 }
 
-/* The source measurement covers one VST2 Mix lane on an audio-only insert.
- * Other active controls, MIDI input and external keys use standard delivery. */
+/* The source measurements cover a single automated port on an audio-only
+ * insert. A preceding instrument may leave an unused MIDI stream at
+ * the filter input. Never split MIDI handled by the plugin. */
 AutomationControl*
-PluginInsert::source_kickstart_mix_control () const
+PluginInsert::single_source_control (uint32_t port) const
 {
-	if (_configured_in.n_midi () || _sidechain || _plugins.size () != 1) {
+	if (_sidechain || _plugins.size () != 1 || (_source_ramp_automation
+	        ? (natural_input_streams ().n_midi () || natural_output_streams ().n_midi ())
+	        : _configured_in.n_midi ())) {
 		return 0;
 	}
-	AutomationControl* mix = 0;
+	AutomationControl* result = 0;
 	std::shared_ptr<AutomationControlList const> cl = _automated_controls.reader ();
 	for (auto const& control : *cl) {
 		if (!control->list () || !static_cast<AutomationList const&> (*control->list ()).automation_playback ()) {
 			continue;
 		}
-		if (control->list ()->parameter ().type () != PluginAutomation || control->list ()->parameter ().id () != 11) {
+		if (control->list ()->parameter ().type () != PluginAutomation || control->list ()->parameter ().id () != port) {
 			return 0;
 		}
-		mix = control.get ();
+		result = control.get ();
 	}
-	return mix;
+	return result;
+}
+
+/* For a logarithmic sweep, the measured 0.001 change threshold is
+ * relative to the log of the parameter range. Split at these boundaries
+ * and let the embedded filter smooth each new target in its own DSP. */
+bool
+PluginInsert::run_source_filter (AutomationControl& control, BufferSet& bufs, samplepos_t start, pframes_t nframes)
+{
+	const auto lane = control.list ();
+	const auto& list = *lane;
+	const auto& desc = control.desc ();
+	if (list.interpolation () != Evoral::ControlList::Logarithmic || desc.lower <= 0 || desc.upper <= desc.lower ||
+	    list.time_domain () != Temporal::AudioTime || Temporal::TempoMap::use ()->n_tempos () != 1) {
+		return false;
+	}
+	PBD::RWLock::ReaderLock lock (list.lock (), PBD::RWLock::TryLock);
+	if (!lock.locked () || list.empty ()) {
+		return false;
+	}
+
+	const samplepos_t end = start + nframes;
+	const double ticks = Temporal::superclock_ticks_per_second () / (double) _session.sample_rate ();
+	const double threshold = .001 * std::log ((double) desc.upper / desc.lower);
+	auto left = list.begin ();
+	double value = (*left)->value;
+	samplepos_t pos = start;
+	auto run_to = [&] (samplepos_t stop) {
+		if (stop > pos) {
+			control.set_value_unchecked (value);
+			connect_and_run (bufs, pos, stop, 1.0, stop - pos, pos - start, false);
+			pos = stop;
+		}
+	};
+	for (auto right = std::next (left); right != list.end (); left = right++) {
+		const samplepos_t a = std::ceil ((*left)->when.superclocks () / ticks);
+		const samplepos_t b = std::ceil ((*right)->when.superclocks () / ticks);
+		const double lo = (*left)->value;
+		const double hi = (*right)->value;
+		if (b <= start) {
+			value = hi;
+			continue;
+		}
+		if (a >= end) {
+			break;
+		}
+		if (lo == hi) {
+			continue;
+		}
+		const double span = ((*right)->when.superclocks () - (*left)->when.superclocks ()) / ticks;
+		const double delta = std::log (hi / lo);
+		if (span > 0 && std::abs (delta) > threshold) {
+			const samplecnt_t step = std::max<samplecnt_t> (200, span * threshold / std::abs (delta));
+			const samplecnt_t elapsed = std::max<samplecnt_t> (0, start - a);
+			const samplepos_t last = a + (elapsed / step) * step;
+			value = lo * std::exp (delta * (last - a) / span);
+			for (samplepos_t t = last + step; t < std::min (b, end); t += step) {
+				run_to (t);
+				value = lo * std::exp (delta * (t - a) / span);
+			}
+		}
+		if (b < end) {
+			run_to (b);
+			value = hi;
+		}
+	}
+	run_to (end);
+	return true;
 }
 
 void
@@ -1532,16 +1640,26 @@ PluginInsert::automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t 
 	/* map start back into loop-range, adjust end */
 	map_loop_range (start, end);
 
+	if (_source_ramp_automation && speed == 1.0 && _session.sample_rate () == 48000 && !_session.get_play_loop ()) {
+		if (AutomationControl* filter = single_source_control (_source_automation_port)) {
+			if (run_source_filter (*filter, bufs, start, nframes)) {
+				return;
+			}
+		}
+	}
+
 	if (_source_kickstart_mix && speed == 1.0 && _session.sample_rate () == 48000 && !_session.get_play_loop ()) {
-		if (AutomationControl* mix = source_kickstart_mix_control ()) {
+		if (AutomationControl* mix = single_source_control (11)) {
 			/* The source host delivers the final value inside a 1024-sample
 			 * project block at its beginning. Keep this grid independent of
 			 * the engine period, preroll and downstream latency. */
 			const samplecnt_t block = 1024;
 			while (nframes) {
-				const samplecnt_t phase = ((start % block) + block) % block;
+				const samplecnt_t phase = (((start + _source_upstream_latency) % block) + block) % block;
 				const pframes_t count = std::min<pframes_t> (nframes, block - phase);
 				const samplepos_t last = start + block - phase - 1;
+				const bool scheduled = _source_input_time && mix->list ()->time_domain () == Temporal::AudioTime &&
+				                       deliver_source_automation (*mix, *mix->list (), start, last + 1, false);
 				timepos_t at (last);
 				if (mix->list ()->time_domain () == Temporal::BeatTime) {
 					/* Nearest-tick rounding can move an edge from the next
@@ -1552,10 +1670,12 @@ PluginInsert::automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t 
 					}
 					at = timepos_t (beat);
 				}
-				bool valid;
-				const float value = mix->list ()->rt_safe_eval (at, valid);
-				if (valid) {
-					mix->set_value_unchecked (value);
+				if (!scheduled) {
+					bool valid;
+					const float value = mix->list ()->rt_safe_eval (at, valid);
+					if (valid) {
+						mix->set_value_unchecked (value);
+					}
 				}
 				connect_and_run (bufs, start, start + count, speed, count, offset, false);
 				start += count;
@@ -2832,9 +2952,12 @@ PluginInsert::state () const
 	}
 	if (_source_input_time) {
 		node.set_property ("live-input-time", true);
+		if (_source_upstream_latency) {
+			node.set_property ("live-upstream-latency", _source_upstream_latency);
+		}
 	}
-	if (_source_vst3_automation_port >= 0) {
-		node.set_property ("live-vst3-automation-port", _source_vst3_automation_port);
+	if (_source_automation_port >= 0) {
+		node.set_property (_source_ramp_automation ? "live-filter-automation-port" : "live-vst3-automation-port", _source_automation_port);
 	}
 
 	/* remember actual i/o configuration (for later placeholder
@@ -2889,12 +3012,19 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	_source_kickstart_mix = type == ARDOUR::MacVST && unique_id == "1129204530" &&
 	                        node.get_property ("live-kickstart-mix-clock", flag) && flag;
 	_source_input_time = node.get_property ("live-input-time", flag) && flag;
+	_source_upstream_latency = 0;
+	if (_source_input_time && (type == ARDOUR::VST3 || _source_kickstart_mix)) {
+		node.get_property ("live-upstream-latency", _source_upstream_latency);
+	}
 
-	_source_vst3_automation_port = -1;
+	_source_automation_port = -1;
 	int32_t source_port;
-	if (type == ARDOUR::VST3 && node.get_property ("live-vst3-automation-port", source_port) &&
+	_source_ramp_automation = false;
+	if ((type == ARDOUR::VST3 || type == ARDOUR::Lua) &&
+	    node.get_property (type == ARDOUR::Lua ? "live-filter-automation-port" : "live-vst3-automation-port", source_port) &&
 	    source_port >= 0 && source_port <= INT16_MAX) {
-		_source_vst3_automation_port = source_port;
+		_source_automation_port = source_port;
+		_source_ramp_automation = type == ARDOUR::Lua;
 	}
 
 	bool any_vst = false;

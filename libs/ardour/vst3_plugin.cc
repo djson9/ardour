@@ -180,12 +180,18 @@ VST3Plugin::default_value (uint32_t port)
 void
 VST3Plugin::set_parameter (uint32_t port, float val, sampleoffset_t when)
 {
+	set_plain_parameter (port, val, when);
+}
+
+void
+VST3Plugin::set_plain_parameter (uint32_t port, double val, sampleoffset_t when)
+{
 	if (!_plug->active () || _plug->is_loading_state () || AudioEngine::instance ()->in_process_thread ()) {
 		/* directly use VST3PI::_input_param_changes */
-		_plug->set_parameter (port, val, when, true);
+		_plug->set_plain_parameter (port, val, when, true, false);
 	} else {
 		assert (when == 0);
-		_plug->set_parameter (port, val, when, false);
+		_plug->set_plain_parameter (port, val, when, false, false);
 		_parameter_queue.write_one (PV (port, val));
 	}
 	Plugin::set_parameter (port, val, when);
@@ -2181,8 +2187,16 @@ VST3PI::try_set_parameter_by_id (Vst::ParamID id, float value)
 void
 VST3PI::set_parameter (uint32_t p, float value, int32 sample_off, bool to_list, bool force)
 {
+	set_plain_parameter (p, value, sample_off, to_list, force);
+}
+
+void
+VST3PI::set_plain_parameter (uint32_t p, double plain, int32 sample_off, bool to_list, bool force)
+{
 	Vst::ParamID id = index_to_id (p);
-	value = _controller->plainParamToNormalized (id, value);
+	/* Round only after the controller translates the physical units.
+	 * Rounding both sides of this conversion changes some ramp values. */
+	const float value = _controller->plainParamToNormalized (id, plain);
 	if (_shadow_data[p] == value && sample_off == 0 && to_list && !force) {
 		return;
 	}

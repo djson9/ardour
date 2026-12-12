@@ -170,6 +170,7 @@ public:
 	/* API for Ardour -- Parameters */
 	bool         try_set_parameter_by_id (Vst::ParamID id, float value);
 	void         set_parameter (uint32_t p, float value, int32 sample_off, bool to_list = true, bool force = false);
+	void         set_plain_parameter (uint32_t p, double value, int32 sample_off, bool to_list, bool force);
 	float        get_parameter (uint32_t p) const;
 	std::string  format_parameter (uint32_t p) const;
 	Vst::ParamID index_to_id (uint32_t) const;
@@ -403,6 +404,7 @@ public:
 	uint32_t parameter_count () const;
 	float    default_value (uint32_t port);
 	void     set_parameter (uint32_t port, float val, sampleoffset_t when);
+	void     set_plain_parameter (uint32_t port, double val, sampleoffset_t when);
 	float    get_parameter (uint32_t port) const;
 	int      get_parameter_descriptor (uint32_t which, ParameterDescriptor&) const;
 	uint32_t nth_parameter (uint32_t port, bool& ok) const;
