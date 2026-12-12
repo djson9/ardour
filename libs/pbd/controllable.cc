@@ -157,10 +157,7 @@ void
 Controllable::remove (Controllable* ctl)
 {
 	PBD::RWLock::WriterLock lm (registry_lock);
-	Controllables::iterator i = std::find (registry.begin(), registry.end(), ctl);
-	if (i != registry.end()) {
-		registry.erase (i);
-	}
+	registry.erase (ctl);
 }
 
 std::shared_ptr<Controllable>
