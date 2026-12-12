@@ -319,6 +319,7 @@ private:
 	bool _source_kickstart_mix : 1;
 	bool _source_input_time : 1;
 	bool _source_ramp_automation : 1;
+	bool _source_gain_automation : 1;
 	int16_t _source_automation_port;
 
 	Match private_can_support_io_configuration (ChanCount const &, ChanCount &) const;
@@ -363,6 +364,7 @@ private:
 	ChanMapping _thru_map; // out-idx <=  in-idx
 
 	AutomationControl* single_source_control (uint32_t port) const;
+	bool run_source_gain (AutomationControl&, BufferSet&, samplepos_t, pframes_t);
 	bool run_source_filter (AutomationControl&, BufferSet&, samplepos_t, pframes_t);
 	bool deliver_source_automation (AutomationControl&, Evoral::ControlList const&, samplepos_t, samplepos_t, bool);
 	void automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t end, double speed, pframes_t nframes);

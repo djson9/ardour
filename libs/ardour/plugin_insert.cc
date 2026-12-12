@@ -75,6 +75,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _source_kickstart_mix (false)
 	, _source_input_time (false)
 	, _source_ramp_automation (false)
+	, _source_gain_automation (false)
 	, _source_automation_port (-1)
 	, _latency_changed (false)
 	, _bypass_port (UINT32_MAX)
@@ -1557,6 +1558,90 @@ PluginInsert::single_source_control (uint32_t port) const
 	return result;
 }
 
+/* A source gain jump at sample t is smoothed over 4 ms. The measured
+ * envelope is the integral of a triangle, sampled every four frames,
+ * centered at t+1. Evaluate the envelope from the actual lane, including
+ * after a seek. Linear segments only need one Lua call per process cycle.
+ */
+bool
+PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samplepos_t start, pframes_t nframes)
+{
+	LuaProc* lua = dynamic_cast<LuaProc*> (_plugins.front ().get ());
+	const auto lane = control.list ();
+	const auto& list = *lane;
+	if (!lua || list.interpolation () != Evoral::ControlList::Linear ||
+	    list.time_domain () != Temporal::AudioTime || Temporal::TempoMap::use ()->n_tempos () != 1) {
+		return false;
+	}
+	PBD::RWLock::ReaderLock lock (list.lock (), PBD::RWLock::TryLock);
+	if (!lock.locked () || list.empty ()) {
+		return false;
+	}
+
+	const double ticks = Temporal::superclock_ticks_per_second () / (double) _session.sample_rate ();
+	const samplepos_t end = start + nframes;
+	const samplecnt_t half = 96;
+	const samplecnt_t step = 4;
+	auto ease = [half] (samplecnt_t frame) {
+		double x = (double) frame / half - 1.0;
+		return 0.5 + x * (1.0 - 0.5 * std::abs (x));
+	};
+
+	samplepos_t pos = start;
+	while (pos < end) {
+		samplepos_t stop = end;
+		auto left = list.begin ();
+		double value = (*left)->value;
+		double slope = 0.0;
+		for (auto right = std::next (left); right != list.end (); left = right++) {
+			const samplepos_t a = std::ceil ((*left)->when.superclocks () / ticks);
+			if (a - half > stop) {
+				break;
+			}
+			const samplepos_t b = std::ceil ((*right)->when.superclocks () / ticks);
+			const double delta = (*right)->value - (*left)->value;
+			if (delta == 0.0) {
+				continue;
+			}
+
+			if (a == b) {
+				const samplepos_t first = b + 1 - half;
+				if (pos < first) {
+					stop = std::min (stop, first);
+				} else if (pos < first + 2 * half) {
+					const samplecnt_t k = ((pos - first) / step) * step;
+					const double y = ease (k);
+					const double d = delta * (ease (k + step) - y) / step;
+					value += delta * y + d * (pos - first - k);
+					slope += d;
+					stop = std::min (stop, first + k + step);
+				} else {
+					value += delta;
+				}
+			} else if (pos < a) {
+				stop = std::min (stop, a);
+			} else if (pos < b) {
+				const double d = delta / (b - a);
+				value += d * (pos - a);
+				slope += d;
+				stop = std::min (stop, b);
+			} else {
+				value += delta;
+			}
+		}
+		control.set_value_unchecked (value);
+		if (slope != 0.0) {
+			lua->set_control_slope (slope);
+		}
+		connect_and_run (bufs, pos, stop, 1.0, stop - pos, pos - start, false);
+		if (slope != 0.0) {
+			lua->set_control_slope (0.0);
+		}
+		pos = stop;
+	}
+	return true;
+}
+
 /* For a logarithmic sweep, the measured 0.001 change threshold is
  * relative to the log of the parameter range. Split at these boundaries
  * and let the embedded filter smooth each new target in its own DSP. */
@@ -1641,8 +1726,9 @@ PluginInsert::automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t 
 	map_loop_range (start, end);
 
 	if (_source_ramp_automation && speed == 1.0 && _session.sample_rate () == 48000 && !_session.get_play_loop ()) {
-		if (AutomationControl* filter = single_source_control (_source_automation_port)) {
-			if (run_source_filter (*filter, bufs, start, nframes)) {
+		if (AutomationControl* control = single_source_control (_source_automation_port)) {
+			if (_source_gain_automation ? run_source_gain (*control, bufs, start, nframes)
+			                            : run_source_filter (*control, bufs, start, nframes)) {
 				return;
 			}
 		}
@@ -2957,7 +3043,9 @@ PluginInsert::state () const
 		}
 	}
 	if (_source_automation_port >= 0) {
-		node.set_property (_source_ramp_automation ? "live-filter-automation-port" : "live-vst3-automation-port", _source_automation_port);
+		const char* port = _source_gain_automation ? "live-gain-automation-port" :
+		                   _source_ramp_automation ? "live-filter-automation-port" : "live-vst3-automation-port";
+		node.set_property (port, _source_automation_port);
 	}
 
 	/* remember actual i/o configuration (for later placeholder
@@ -3019,12 +3107,15 @@ PluginInsert::set_state(const XMLNode& node, int version)
 
 	_source_automation_port = -1;
 	int32_t source_port;
+	_source_gain_automation = type == ARDOUR::Lua && node.get_property ("live-gain-automation-port", source_port);
+	const bool source_filter = type == ARDOUR::Lua && !_source_gain_automation && node.get_property ("live-filter-automation-port", source_port);
+	const bool source_vst = type == ARDOUR::VST3 && node.get_property ("live-vst3-automation-port", source_port);
 	_source_ramp_automation = false;
-	if ((type == ARDOUR::VST3 || type == ARDOUR::Lua) &&
-	    node.get_property (type == ARDOUR::Lua ? "live-filter-automation-port" : "live-vst3-automation-port", source_port) &&
-	    source_port >= 0 && source_port <= INT16_MAX) {
+	if ((_source_gain_automation || source_filter || source_vst) && source_port >= 0 && source_port <= INT16_MAX) {
 		_source_automation_port = source_port;
 		_source_ramp_automation = type == ARDOUR::Lua;
+	} else {
+		_source_gain_automation = false;
 	}
 
 	bool any_vst = false;

@@ -727,6 +727,17 @@ LuaProc::reconfigure_io (ChanCount in, ChanCount aux_in, ChanCount out)
 	return true;
 }
 
+/* An opted-in single-control script can read the per-sample increment
+ * in the units of its control. A scalar avoids exposing pointers into
+ * transient host buffers. The caller clears it after each ramp. */
+void
+LuaProc::set_control_slope (double slope)
+{
+	lua_State* L = lua.getState ();
+	lua_pushnumber (L, slope);
+	lua_setglobal (L, "CtrlSlope");
+}
+
 int
 LuaProc::connect_and_run (BufferSet& bufs,
 		samplepos_t start, samplepos_t end, double speed,
