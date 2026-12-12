@@ -68,6 +68,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _strict_io (false)
 	, _custom_cfg (false)
 	, _maps_from_state (false)
+	, _source_kickstart_mix (false)
 	, _latency_changed (false)
 	, _bypass_port (UINT32_MAX)
 	, _inverted_bypass_enable (false)
@@ -1389,6 +1390,28 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 	 */
 }
 
+/* The source measurement covers one VST2 Mix lane on an audio-only insert.
+ * Other active controls, MIDI input and external keys use standard delivery. */
+AutomationControl*
+PluginInsert::source_kickstart_mix_control () const
+{
+	if (_configured_in.n_midi () || _sidechain || _plugins.size () != 1) {
+		return 0;
+	}
+	AutomationControl* mix = 0;
+	std::shared_ptr<AutomationControlList const> cl = _automated_controls.reader ();
+	for (auto const& control : *cl) {
+		if (!control->list () || !static_cast<AutomationList const&> (*control->list ()).automation_playback ()) {
+			continue;
+		}
+		if (control->list ()->parameter ().type () != PluginAutomation || control->list ()->parameter ().id () != 11) {
+			return 0;
+		}
+		mix = control.get ();
+	}
+	return mix;
+}
+
 void
 PluginInsert::automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t end, double speed, pframes_t nframes)
 {
@@ -1404,6 +1427,40 @@ PluginInsert::automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t 
 
 	/* map start back into loop-range, adjust end */
 	map_loop_range (start, end);
+
+	if (_source_kickstart_mix && speed == 1.0 && _session.sample_rate () == 48000 && !_session.get_play_loop ()) {
+		if (AutomationControl* mix = source_kickstart_mix_control ()) {
+			/* The source host delivers the final value inside a 1024-sample
+			 * project block at its beginning. Keep this grid independent of
+			 * the engine period, preroll and downstream latency. */
+			const samplecnt_t block = 1024;
+			while (nframes) {
+				const samplecnt_t phase = ((start % block) + block) % block;
+				const pframes_t count = std::min<pframes_t> (nframes, block - phase);
+				const samplepos_t last = start + block - phase - 1;
+				timepos_t at (last);
+				if (mix->list ()->time_domain () == Temporal::BeatTime) {
+					/* Nearest-tick rounding can move an edge from the next
+					 * block into the current block. */
+					Temporal::Beats beat = at.beats ();
+					if (timepos_t (beat).samples () > last) {
+						beat -= Temporal::Beats::one_tick ();
+					}
+					at = timepos_t (beat);
+				}
+				bool valid;
+				const float value = mix->list ()->rt_safe_eval (at, valid);
+				if (valid) {
+					mix->set_value_unchecked (value);
+				}
+				connect_and_run (bufs, start, start + count, speed, count, offset, false);
+				start += count;
+				offset += count;
+				nframes -= count;
+			}
+			return;
+		}
+	}
 
 	const bool no_split_cycle =_plugins.front()->requires_fixed_sized_buffers () || _plugins.front()->get_info ()->type == ARDOUR::VST3;
 
@@ -2666,6 +2723,9 @@ PluginInsert::state () const
 	node.set_property("type", _plugins[0]->state_node_name());
 	node.set_property("unique-id", _plugins[0]->unique_id());
 	node.set_property("count", (uint32_t)_plugins.size());
+	if (_source_kickstart_mix) {
+		node.set_property ("live-kickstart-mix-clock", true);
+	}
 
 	/* remember actual i/o configuration (for later placeholder
 	 * in case the plugin goes missing) */
@@ -2713,6 +2773,11 @@ PluginInsert::set_state(const XMLNode& node, int version)
 
 	if (! parse_plugin_type (node, type, unique_id)) {
 		return -1;
+	}
+
+	_source_kickstart_mix = false;
+	if (type == ARDOUR::MacVST && unique_id == "1129204530") {
+		node.get_property ("live-kickstart-mix-clock", _source_kickstart_mix);
 	}
 
 	bool any_vst = false;
