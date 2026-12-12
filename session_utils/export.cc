@@ -38,6 +38,8 @@
 #include "ardour/export_format_specification.h"
 #include "ardour/export_filename.h"
 #include "ardour/route.h"
+#include "ardour/plugin_insert.h"
+#include "ardour/unknown_processor.h"
 #include "ardour/session_metadata.h"
 #include "ardour/broadcast_info.h"
 
@@ -195,6 +197,13 @@ static int export_session (Session *session,
 			if (Glib::file_test (Glib::build_filename (settings.route_folder, label + ".wav"), Glib::FILE_TEST_EXISTS)) {
 				cerr << "Route export already exists: " << label << endl;
 				return -1;
+			}
+			for (uint32_t i = 0; auto processor = route->nth_processor (i); ++i) {
+				if (std::dynamic_pointer_cast<UnknownProcessor> (processor)) {
+					cerr << "* Missing processor on " << route->name () << ": " << processor->name () << endl;
+				} else if (std::dynamic_pointer_cast<PluginInsert> (processor)) {
+					cout << "* Loaded processor on " << route->name () << ": " << processor->name () << endl;
+				}
 			}
 			register_outputs (config, outputs);
 			name->set_folder (settings.route_folder);
