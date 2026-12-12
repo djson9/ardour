@@ -364,6 +364,7 @@ private:
 	ChanMapping _thru_map; // out-idx <=  in-idx
 
 	AutomationControl* single_source_control (uint32_t port) const;
+	bool skip_source_preroll (BufferSet&, samplepos_t, samplepos_t, double, pframes_t);
 	bool run_source_gain (AutomationControl&, BufferSet&, samplepos_t, pframes_t);
 	bool run_source_filter (AutomationControl&, BufferSet&, samplepos_t, pframes_t);
 	bool deliver_source_automation (AutomationControl&, Evoral::ControlList const&, samplepos_t, samplepos_t, bool);
@@ -393,8 +394,10 @@ private:
 
 	void latency_changed ();
 	bool _latency_changed;
+	uint16_t _source_preroll_limit;
 	uint32_t _bypass_port;
 	bool     _inverted_bypass_enable;
+	uint16_t _source_preroll_done;
 
 	typedef std::map<uint32_t, std::shared_ptr<ReadOnlyControl> >CtrlOutMap;
 	CtrlOutMap _control_outputs;

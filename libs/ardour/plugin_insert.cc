@@ -78,8 +78,10 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _source_gain_automation (false)
 	, _source_automation_port (-1)
 	, _latency_changed (false)
+	, _source_preroll_limit (0)
 	, _bypass_port (UINT32_MAX)
 	, _inverted_bypass_enable (false)
+	, _source_preroll_done (0)
 {
 	_stat_reset.store (0);
 	_flush.store (0);
@@ -1453,6 +1455,38 @@ PluginInsert::silence (samplecnt_t nframes, samplepos_t start_sample)
 	_timing_stats.update ();
 }
 
+/* Some adaptive effects learn from every block the host supplies, including
+ * stopped cycles before export starts. A source project may specify how many frames
+ * of this initial silence reached an insert. Never discard moving transport,
+ * nonzero input, an auxiliary input, or a partial processing block. Once
+ * playback or live input has started, process all future cycles normally.
+ */
+bool
+PluginInsert::skip_source_preroll (BufferSet& bufs, samplepos_t start, samplepos_t end, double speed, pframes_t nframes)
+{
+	if (_source_preroll_done == UINT16_MAX) {
+		return false;
+	}
+	if (speed != 0 || start != 0 || end != 0 ||
+	    !nframes || _source_preroll_limit % nframes != 0 || _sidechain ||
+	    _configured_in.n_audio () != 2 || _configured_out.n_audio () != 2 ||
+	    _configured_in.n_midi () || _configured_out.n_midi () || bufs.count ().n_audio () < 2) {
+		_source_preroll_done = UINT16_MAX;
+		return false;
+	}
+	pframes_t sample;
+	if (!bufs.get_audio (0).check_silence (nframes, sample) ||
+	    !bufs.get_audio (1).check_silence (nframes, sample)) {
+		_source_preroll_done = UINT16_MAX;
+		return false;
+	}
+	if (_source_preroll_done >= _source_preroll_limit) {
+		return true;
+	}
+	_source_preroll_done += nframes;
+	return false;
+}
+
 void
 PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sample, double speed, pframes_t nframes, bool)
 {
@@ -1505,7 +1539,9 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 		/* A render can advance before the audible transport starts. Use its
 		 * supplied speed to evaluate automation at its supplied sample range.
 		 */
-		if (speed != 0 || _session.transport_rolling() || _session.bounce_processing()) {
+		if (_source_preroll_limit && skip_source_preroll (bufs, start_sample, end_sample, speed, nframes)) {
+			bypass (bufs, nframes);
+		} else if (speed != 0 || _session.transport_rolling() || _session.bounce_processing()) {
 			automate_and_run (bufs, start_sample, end_sample, speed, nframes);
 		} else {
 			PBD::Mutex::Lock lm (control_lock(), PBD::Mutex::TryLock);
@@ -3038,6 +3074,9 @@ PluginInsert::state () const
 	}
 	if (_source_input_time) {
 		node.set_property ("live-input-time", true);
+		if (_source_preroll_limit) {
+			node.set_property ("live-silent-preroll-frames", static_cast<uint32_t> (_source_preroll_limit));
+		}
 		if (_source_upstream_latency) {
 			node.set_property ("live-upstream-latency", _source_upstream_latency);
 		}
@@ -3100,6 +3139,12 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	_source_kickstart_mix = type == ARDOUR::MacVST && unique_id == "1129204530" &&
 	                        node.get_property ("live-kickstart-mix-clock", flag) && flag;
 	_source_input_time = node.get_property ("live-input-time", flag) && flag;
+	_source_preroll_done = _source_preroll_limit = 0;
+	uint32_t preroll_frames;
+	if (_source_input_time && type == ARDOUR::AudioUnit &&
+	    node.get_property ("live-silent-preroll-frames", preroll_frames) && preroll_frames < UINT16_MAX) {
+		_source_preroll_limit = static_cast<uint16_t> (preroll_frames);
+	}
 	_source_upstream_latency = 0;
 	if (_source_input_time && (type == ARDOUR::VST3 || type == ARDOUR::AudioUnit || _source_kickstart_mix)) {
 		node.get_property ("live-upstream-latency", _source_upstream_latency);
