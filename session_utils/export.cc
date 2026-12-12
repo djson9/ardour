@@ -38,6 +38,8 @@
 #include "ardour/export_format_specification.h"
 #include "ardour/export_filename.h"
 #include "ardour/route.h"
+#include "ardour/midi_track.h"
+#include "ardour/midi_playlist.h"
 #include "ardour/plugin_insert.h"
 #include "ardour/unknown_processor.h"
 #include "ardour/session_metadata.h"
@@ -91,6 +93,32 @@ static int export_session (Session *session,
 		std::string outfile,
 		ExportSettings const& settings)
 {
+	// A newly opened headless session can still have pending MIDI playlist
+	// updates. Populate the same playback caches the disk reader consumes
+	// before beginning a single-pass export at any transport position.
+	auto midi_routes = session->get_routes ();
+	for (auto const& route : *midi_routes) {
+		auto track = std::dynamic_pointer_cast<MidiTrack> (route);
+		if (!track) {
+			continue;
+		}
+		auto playlist = std::dynamic_pointer_cast<MidiPlaylist> (track->playlist ());
+		if (playlist) {
+			auto event_count = [&playlist] () {
+				auto* buffer = playlist->rendered ();
+				RTMidiBuffer::WriteProtectRender guard (*buffer);
+				guard.acquire ();
+				return buffer->size ();
+			};
+			const size_t before = settings.route_folder.empty () ? 0 : event_count ();
+			playlist->render (&track->playback_filter ());
+			if (!settings.route_folder.empty ()) {
+				cout << "* MIDI events on " << route->name () << ": " << before
+				     << " before playback preparation, " << event_count () << " ready" << endl;
+			}
+		}
+	}
+
 	ExportTimespanPtr tsp = session->get_export_handler()->add_timespan();
 	std::shared_ptr<ARDOUR::BroadcastInfo> b;
 
@@ -247,6 +275,7 @@ static int export_session (Session *session,
 	status->finish (TRS_UI);
 
 	printf ("* Done.\n");
+	fflush (stdout);
 	return 0;
 }
 
@@ -379,7 +408,7 @@ int main (int argc, char* argv[])
 		return EXIT_FAILURE;
 	}
 
-	SessionUtils::init(false);
+	SessionUtils::init (!settings.route_folder.empty ());
 	Session* s = 0;
 
 	s = SessionUtils::load_session (argv[optind], argv[optind+1]);
