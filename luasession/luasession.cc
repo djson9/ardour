@@ -18,6 +18,7 @@
 
 #include "pbd/basename.h"
 #include "pbd/debug.h"
+#include "pbd/dispatch_native_events.h"
 #include "pbd/error.h"
 #include "pbd/event_loop.h"
 #include "pbd/failed_constructor.h"
@@ -311,6 +312,7 @@ create_session (string dir, string state, uint32_t rate)
 		cerr << "unknown exception.\n";
 		return 0;
 	}
+	PBD::dispatch_pending_native_events ();
 	Glib::usleep (1000000); // allow signal propagation, callback/thread-pool setup
 	if (!s) {
 		return 0;
@@ -344,6 +346,7 @@ load_session (string dir, string state)
 		cerr << "unknown exception.\n";
 		return 0;
 	}
+	PBD::dispatch_pending_native_events ();
 	Glib::usleep (1000000); // allow signal propagation, callback/thread-pool setup
 	if (!s) {
 		return 0;

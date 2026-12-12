@@ -22,6 +22,7 @@
 
 
 #include "pbd/debug.h"
+#include "pbd/dispatch_native_events.h"
 #include "pbd/event_loop.h"
 #include "pbd/error.h"
 #include "pbd/failed_constructor.h"
@@ -170,6 +171,7 @@ static Session * _load_session (string dir, string state)
 
 	Session* session = new Session (*engine, dir, state);
 	engine->set_session (session);
+	PBD::dispatch_pending_native_events ();
 
 	/* Wait for a few cycle, apply latency compensation, push port info back to backend.
 	 * Theoretically 1 cycle is sufficient, but we can warm up caches, too ..
