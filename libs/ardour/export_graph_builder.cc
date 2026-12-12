@@ -171,20 +171,17 @@ ExportGraphBuilder::process (samplecnt_t samples, bool last_cycle)
 {
 	assert(samples <= process_buffer_samples);
 
-	sampleoffset_t off = 0;
+	/* A complete pre-roll cycle still feeds every channel's delay line.
+	 * Skipping even one port here drops the start of its export when
+	 * downstream latency spans multiple process cycles. */
+	samplecnt_t const preroll = session.remaining_latency_preroll ();
+	sampleoffset_t const off = preroll > _master_align ? std::min<samplecnt_t> (preroll - _master_align, samples) : 0;
+
 	for (ChannelMap::iterator it = channels.begin(); it != channels.end(); ++it) {
 		Buffer const* buf;
 		it->first->read (buf, samples);
-
-		if (session.remaining_latency_preroll () >= _master_align + samples) {
-			/* Skip processing during pre-roll, only read/write export ringbuffers */
-			return 0;
-		}
-
-		off = 0;
-		if (session.remaining_latency_preroll () > _master_align) {
-			off = session.remaining_latency_preroll () - _master_align;
-			assert (off < samples);
+		if (off == samples) {
+			continue;
 		}
 
 		AudioBuffer const* ab = dynamic_cast<AudioBuffer const*> (buf);
