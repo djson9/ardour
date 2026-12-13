@@ -71,6 +71,7 @@ public:
 	void update_id (PBD::ID);
 	void set_owner (SessionObject*);
 	void set_state_dir (const std::string& d = "");
+	bool uses_source_input_time () const { return _source_input_time; }
 
 	void run (BufferSet& in, samplepos_t start_sample, samplepos_t end_sample, double speed, pframes_t nframes, bool);
 	void silence (samplecnt_t nframes, samplepos_t start_sample);

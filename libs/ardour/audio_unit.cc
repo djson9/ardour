@@ -51,6 +51,7 @@
 #include "ardour/filesystem_paths.h"
 #include "ardour/io.h"
 #include "ardour/midi_buffer.h"
+#include "ardour/plugin_insert.h"
 #include "ardour/route.h"
 #include "ardour/session.h"
 #include "ardour/tempo.h"
@@ -1631,7 +1632,22 @@ AUPlugin::get_beat_and_tempo_callback (Float64* outCurrentBeat,
 
 	if (outCurrentBeat) {
 		const timepos_t now (transport_sample);
-		*outCurrentBeat = tmap->metric_at (now).tempo ().quarter_note_position_at (now.superclocks ());
+		TempoPoint const& tempo = tmap->metric_at (now).tempo ();
+		PluginInsert const* const insert = dynamic_cast<PluginInsert const*> (plugin_insert ());
+		const int rate = _session.sample_rate ();
+		const samplepos_t at = superclock_to_samples (tempo.sclock (), rate);
+		if (insert && insert->uses_source_input_time () && !tempo.actually_ramped () &&
+		    samples_to_superclock (at, rate) == tempo.sclock ()) {
+			/* A tempo-synced AU can make a different decision on the first
+			 * frame of a block if the beat differs by one bit. Form the
+			 * per-sample increment once, then apply it on the sample grid.
+			 * Keep that rounding even with -ffast-math. Otherwise clang
+			 * moves the elapsed samples into the numerator. */
+			const volatile double per_sample = tempo.quarter_notes_per_minute () / (60.0 * rate);
+			*outCurrentBeat = DoubleableBeats (tempo.beats ()).to_double () + (transport_sample - at) * per_sample;
+		} else {
+			*outCurrentBeat = tempo.quarter_note_position_at (now.superclocks ());
+		}
 	}
 
 	if (outCurrentTempo) {
