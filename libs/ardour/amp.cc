@@ -49,6 +49,7 @@ Amp::Amp (Session& s, const std::string& name, std::shared_ptr<GainControl> gc, 
 	, _gain_automation_buffer(0)
 	, _midi_amp (control_midi_also)
 	, _midi_muted (false)
+	, _flush_subnormals (false)
 {
 	set_display_name (name);
 	add_control (_gain_control);
@@ -172,6 +173,21 @@ Amp::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t /*end_sample*/,
 			/* unity target gain */
 			_current_gain = target_gain;
 			_midi_muted = false;
+		}
+	}
+
+	/* Preserve the project's floating-point mode at a mixer boundary
+	 * without changing the process thread or any plug-in's own mode. */
+	if (_flush_subnormals) {
+		for (BufferSet::audio_iterator i = bufs.audio_begin (); i != bufs.audio_end (); ++i) {
+			Sample* const samples = i->data ();
+			for (pframes_t j = 0; j < nframes; ++j) {
+				uint32_t bits;
+				std::memcpy (&bits, &samples[j], sizeof (bits));
+				if (!(bits & 0x7f800000u)) {
+					samples[j] = 0.f;
+				}
+			}
 		}
 	}
 }
@@ -379,6 +395,9 @@ Amp::state () const
 			assert (0);
 			break;
 	}
+	if (_flush_subnormals) {
+		node.set_property ("flush-subnormals", true);
+	}
 	node.add_child_nocopy (_gain_control->get_state());
 
 	return node;
@@ -390,6 +409,8 @@ Amp::set_state (const XMLNode& node, int version)
 	XMLNode* gain_node;
 
 	Processor::set_state (node, version);
+	_flush_subnormals = false;
+	node.get_property ("flush-subnormals", _flush_subnormals);
 
 	if ((gain_node = node.child (Controllable::xml_node_name.c_str ())) != 0) {
 		_gain_control->set_state (*gain_node, version);

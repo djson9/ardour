@@ -83,6 +83,7 @@ private:
 	gain_t* _gain_automation_buffer;
 	bool _midi_amp;
 	bool _midi_muted;
+	bool _flush_subnormals;
 };
 
 
