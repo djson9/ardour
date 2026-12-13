@@ -742,11 +742,19 @@ LuaProc::reconfigure_io (ChanCount in, ChanCount aux_in, ChanCount out)
  * in the units of its control. A scalar avoids exposing pointers into
  * transient host buffers. The caller clears it after each ramp. */
 void
-LuaProc::set_control_slope (double slope)
+LuaProc::set_control_slope (double slope, const double* start)
 {
 	lua_State* L = lua.getState ();
 	lua_pushnumber (L, slope);
 	lua_setglobal (L, "CtrlSlope");
+	// The visible port is single precision. Keep the unrounded origin for
+	// scripts that quantize each point after interpolating the whole ramp.
+	if (start) {
+		lua_pushnumber (L, *start);
+	} else {
+		lua_pushnil (L);
+	}
+	lua_setglobal (L, "CtrlRampStart");
 }
 
 int

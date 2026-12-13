@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdlib.h>
 #if defined(__SSE2__)
 #include <xmmintrin.h>
@@ -231,6 +232,146 @@ ThreeBandCrossover::downsample (float* input, float* output, uint32_t count)
 		output[i] = .5f * (even + _odd);
 		_odd = _down.process (*input++, 1);
 	}
+}
+
+LookaheadLimiter::LookaheadLimiter (double rate)
+	: _rate (isfinite_local (rate) && rate >= 8000. && rate <= 768000. ? rate : 48000.)
+	, _delay (2 * static_cast<uint32_t> (std::floor (_rate / 1500. + .5)))
+	, _width (_delay / 2 + 1)
+{
+	_inverse_width = 1.f / _width;
+	for (Channel& c : _channel) {
+		c.audio.resize (_delay);
+		c.queue.resize (_delay);
+		c.first.resize (_width);
+		c.second.resize (_width);
+	}
+	set_controls (0., 0., -.2, 75., 0.);
+}
+
+void
+LookaheadLimiter::reset ()
+{
+	_frame = _pos = _tap = _silence = 0;
+	for (Channel& c : _channel) {
+		c.head = c.size = 0;
+		c.gain = 1.;
+		c.sum_a = c.sum_b = 0.;
+		std::fill (c.audio.begin (), c.audio.end (), 0.f);
+		std::fill (c.first.begin (), c.first.end (), 0.);
+		std::fill (c.second.begin (), c.second.end (), 0.);
+	}
+}
+
+double
+LookaheadLimiter::normalized_db (double db)
+{
+	// Round the normalized 48 dB control before translating back to dB.
+	// The subtraction happens after widening to avoid a second rounding.
+	return static_cast<float> ((db + 24.) / 48.) * 48. - 24.;
+}
+
+float
+LookaheadLimiter::coefficient (double db)
+{
+	// An isolated gain sweep resolves 2^17 steps per octave. Constrain
+	// the fitted fourth-order curve to give exactly 1 and 2 at its ends.
+	if (!isfinite_local (db)) {
+		return 1.f;
+	}
+	const double bounded = std::max (-36., std::min (36., db));
+	// Preserve this float boundary with -ffast-math. Reassociating the
+	// two constants changes which tick wins on a slow fade.
+	const volatile float decades = static_cast<float> (normalized_db (bounded)) * .05f;
+	const float octaves = decades * 3.321928094887362f;
+	const double value = std::nearbyint (octaves * 131072.) / 131072.;
+	const double octave = std::floor (value);
+	const double f = value - octave;
+	const double linear = 1. + f * (.69305014 + f * (.24128735 + f * (.05217463 + f * .01348788)));
+	return static_cast<float> (std::ldexp (linear, static_cast<int> (octave)));
+}
+
+void
+LookaheadLimiter::set_controls (double trim_db, double slope_db, double ceiling_db, double release_ms, double link)
+{
+	_trim_db = isfinite_local (trim_db) ? trim_db : 0.;
+	_slope = isfinite_local (slope_db) ? slope_db : 0.;
+	_ceiling = coefficient (std::min (0., std::max (-24., ceiling_db)));
+	// Decay rate estimated on an isolated over-ceiling transient.
+	_release = static_cast<float> (std::exp (-999.9948 / (_rate * std::min (3000., std::max (.01, release_ms)))));
+	_link = static_cast<float> (std::min (1., std::max (0., link)));
+}
+
+float
+LookaheadLimiter::tick (Channel& c, float input, float peak)
+{
+	// A decreasing deque gives a sliding maximum without scanning the
+	// window on every sample. At most one element can expire per frame.
+	if (c.size && _frame - c.queue[c.head].frame >= _delay) {
+		c.head = (c.head + 1) % _delay;
+		--c.size;
+	}
+	while (c.size && c.queue[(c.head + c.size - 1) % _delay].level <= peak) {
+		--c.size;
+	}
+	c.queue[(c.head + c.size) % _delay] = Peak { _frame, peak };
+	++c.size;
+	const float held = c.queue[c.head].level;
+	const float target = held > _ceiling ? _ceiling / held : 1.f;
+	// The short-release detector recovers in single precision. Long
+	// releases use double so rounding cannot hold the detector far below
+	// unity. Only clear the last two float steps after sustained silence.
+	if (_release <= .8) {
+		const float last = static_cast<float> (c.gain);
+		const float next = last + (1.f - last) * (1.f - static_cast<float> (_release));
+		c.gain = std::min (target, next);
+	} else {
+		c.gain = std::min<double> (target, 1. - (1. - c.gain) * _release);
+	}
+	if (_silence >= _rate * .1 && c.gain >= 1.f - std::numeric_limits<float>::epsilon ()) {
+		c.gain = 1.;
+	}
+
+	// Two box filters make the triangular gain window. Accumulate the
+	// reduction in double so that an old peak leaves no audible DC bias.
+	const double reduction = 1. - c.gain;
+	c.sum_a += reduction - c.first[_tap];
+	c.first[_tap] = reduction;
+	const double a = c.sum_a / _width;
+	c.sum_b += a - c.second[_tap];
+	c.second[_tap] = a;
+	const double smoothed = static_cast<float> (c.sum_b) * static_cast<double> (_inverse_width);
+	const float scale = static_cast<float> (std::min (1., std::max (0., 1. - smoothed)));
+	const float result = c.audio[_pos] * scale;
+	c.audio[_pos] = input;
+	return std::max (-_ceiling, std::min (_ceiling, result));
+}
+
+void
+LookaheadLimiter::process (float* left, float* right, float* out_left, float* out_right, uint32_t count)
+{
+	float trim = coefficient (_trim_db);
+	for (uint32_t i = 0; i < count; ++i) {
+		if (i && _slope != 0.) {
+			trim = coefficient (_trim_db + i * _slope);
+		}
+		const float l = left[i] * trim;
+		const float r = right[i] * trim;
+		const float ll = std::abs (l);
+		const float rr = std::abs (r);
+		const float peak = std::max (ll, rr);
+		if (peak != 0.f) {
+			_silence = 0;
+		} else if (_silence < _rate) {
+			++_silence;
+		}
+		out_left[i]  = tick (_channel[0], l, ll + _link * (peak - ll));
+		out_right[i] = tick (_channel[1], r, rr + _link * (peak - rr));
+		_pos = (_pos + 1) % _delay;
+		_tap = (_tap + 1) % _width;
+		++_frame;
+	}
+	_trim_db += count * _slope;
 }
 
 void

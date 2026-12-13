@@ -399,6 +399,7 @@ private:
 
 	void latency_changed ();
 	bool _latency_changed;
+	bool _source_smooth_gain;
 	uint16_t _source_preroll_limit;
 	uint32_t _bypass_port;
 	bool     _inverted_bypass_enable;

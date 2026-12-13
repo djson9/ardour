@@ -37,6 +37,7 @@
 #include "ardour/automation_list.h"
 #include "ardour/buffer_set.h"
 #include "ardour/debug.h"
+#include "ardour/dsp_filter.h"
 #include "ardour/event_type_map.h"
 #include "ardour/ladspa_plugin.h"
 #include "ardour/luaproc.h"
@@ -82,6 +83,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _source_limit_negative_preroll (false)
 	, _source_automation_port (-1)
 	, _latency_changed (false)
+	, _source_smooth_gain (false)
 	, _source_preroll_limit (0)
 	, _bypass_port (UINT32_MAX)
 	, _inverted_bypass_enable (false)
@@ -1842,6 +1844,51 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 				} else {
 					value += delta;
 				}
+			} else if (_source_smooth_gain) {
+				// A finite ramp is the difference of two positive parts.
+				// Averaging each over a symmetric 192-frame window turns
+				// the corners into parabolas. Interpolate four frames at
+				// a time, always relative to the knot, even after a seek.
+				const double scale = delta / (b - a);
+				const samplepos_t x0 = pos - a - 1;
+				// Restart interpolation before the control traverses 1/128
+				// of its normalized 48 dB range, or after 65536 frames.
+				// Derive the same anchors after a seek or a buffer split.
+				if (x0 >= half && x0 < b - a - half) {
+					const double limit = std::ceil ((b - a) * .375 / std::abs (delta)) - 1.;
+					const samplecnt_t span = static_cast<samplecnt_t> (std::max (1., std::min (65536., limit)));
+					const samplecnt_t lo = half + ((x0 - half) / span) * span;
+					const samplecnt_t hi = std::min<samplecnt_t> (lo + span, b - a - 1);
+					const double origin = (*left)->value;
+					const double v0 = DSP::LookaheadLimiter::normalized_db (static_cast<float> (origin + lo * scale));
+					const double v1 = DSP::LookaheadLimiter::normalized_db (static_cast<float> (origin + hi * scale));
+					const double rate = (v1 - v0) / (hi - lo);
+					value += v0 - origin + (x0 - lo) * rate;
+					slope += rate;
+					stop = std::min (stop, std::min (a + 1 + hi, b + 1 - half));
+					continue;
+				}
+				auto corner = [&] (samplepos_t knot, double rate) {
+					const samplepos_t x = pos - knot - 1;
+					if (x < -half) {
+						stop = std::min (stop, knot + 1 - half);
+					} else if (x >= half) {
+						value += x * rate;
+						slope += rate;
+					} else {
+						const samplecnt_t k = ((x + half) / step) * step;
+						const double d = (2. * k + step) / (4. * half);
+						value += rate * ((double) k * k / (4. * half) + d * (x + half - k));
+						slope += rate * d;
+						stop = std::min (stop, knot + 1 - half + k + step);
+					}
+				};
+				if (pos >= b + 1 + half) {
+					value += delta;
+				} else {
+					corner (a, scale);
+					corner (b, -scale);
+				}
 			} else if (pos < a) {
 				stop = std::min (stop, a);
 			} else if (pos < b) {
@@ -1855,7 +1902,7 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 		}
 		control.set_value_unchecked (value);
 		if (slope != 0.0) {
-			lua->set_control_slope (slope);
+			lua->set_control_slope (slope, _source_smooth_gain ? &value : nullptr);
 		}
 		connect_and_run (bufs, pos, stop, 1.0, stop - pos, pos - start, false);
 		if (slope != 0.0) {
@@ -3288,6 +3335,9 @@ PluginInsert::state () const
 		                   _source_gain_automation ? "live-gain-automation-port" :
 		                   _source_ramp_automation ? "live-filter-automation-port" : "live-vst3-automation-port";
 		node.set_property (port, _source_automation_port);
+		if (_source_gain_automation && _source_smooth_gain) {
+			node.set_property ("live-smooth-gain", true);
+		}
 		if (_source_smooth_bypass) {
 			node.set_property ("live-smooth-bypass", true);
 		}
@@ -3367,6 +3417,7 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	_source_automation_port = -1;
 	int32_t source_port;
 	_source_gain_automation = type == ARDOUR::Lua && node.get_property ("live-gain-automation-port", source_port);
+	_source_smooth_gain = _source_gain_automation && node.get_property ("live-smooth-gain", flag) && flag;
 	const bool source_filter = type == ARDOUR::Lua && !_source_gain_automation && node.get_property ("live-filter-automation-port", source_port);
 	const bool source_vst = type == ARDOUR::VST3 && node.get_property ("live-vst3-automation-port", source_port);
 	const bool source_bypass = type == ARDOUR::MacVST && _source_input_time && !_source_kickstart_mix &&

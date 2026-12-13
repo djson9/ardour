@@ -246,6 +246,39 @@ namespace ARDOUR { namespace DSP {
 		float _mid_gain = 1.f;
 	};
 
+	/** Two independent lookahead peak detectors with adjustable stereo
+	 * linking. Size all delay and smoothing lines before the audio callback.
+	 */
+	class LIBARDOUR_API LookaheadLimiter {
+	public:
+		explicit LookaheadLimiter (double rate);
+		void reset ();
+		uint32_t latency () const { return _delay; }
+		void set_controls (double trim_db, double slope_db, double ceiling_db, double release_ms, double link);
+		void process (float* left, float* right, float* out_left, float* out_right, uint32_t count);
+		static double normalized_db (double db);
+		static float coefficient (double db);
+
+	private:
+		struct Peak {
+			uint64_t frame;
+			float level;
+		};
+		struct Channel {
+			std::vector<float> audio;
+			std::vector<Peak> queue;
+			std::vector<double> first, second;
+			uint32_t head = 0, size = 0;
+			double gain = 1., sum_a = 0, sum_b = 0;
+		};
+		float tick (Channel&, float input, float peak);
+		Channel _channel[2];
+		double _rate, _trim_db = 0, _slope = 0, _release = 0;
+		float _ceiling = 1.f, _link = 0, _inverse_width;
+		uint64_t _frame = 0;
+		uint32_t _delay, _width, _pos = 0, _tap = 0, _silence = 0;
+	};
+
 	/** Stereo-linked RMS gain computer with independent slopes above
 	 * and below threshold. Adds the result into an existing stereo pair.
 	 * Optional cubic curves operate on one octave's normalized argument.
