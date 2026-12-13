@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdlib.h>
 
 #include "ardour/ardour.h"
@@ -133,7 +134,11 @@ static inline float
 svf_float (float value)
 {
 	volatile float rounded = value;
-	return rounded;
+	// Keep the filter independent of the host thread's denormal mode.
+	float result = rounded;
+	uint32_t bits;
+	std::memcpy (&bits, &result, sizeof (bits));
+	return (bits & 0x7f800000u) ? result : 0.f;
 }
 
 void
@@ -148,7 +153,8 @@ StateVariable::run (float* data, uint32_t count)
 		const float r = svf_float (v + svf_float (prev - 2.f * t));
 		const float p = svf_float (svf_float (s - svf_float (2.f * _alpha * s)) + svf_float (_beta * r));
 		const float q = svf_float (svf_float (t + svf_float (2.f * _beta * s)) + svf_float (_gamma * r));
-		data[i] = svf_float (svf_float (_direct * x) + svf_float (_band * p)) + svf_float (_low * q);
+		const float dry_band = svf_float (svf_float (_direct * x) + svf_float (_band * p));
+		data[i] = svf_float (dry_band + svf_float (_low * q));
 		prev = v;
 		s = p;
 		t = q;
