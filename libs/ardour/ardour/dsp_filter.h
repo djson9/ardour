@@ -369,6 +369,9 @@ namespace ARDOUR { namespace DSP {
 		void set_curve (double above, double above_slope, double below, double below_slope);
 		void set_log2 (double a, double b, double c, double d);
 		void set_exp2 (double a, double b, double c, double d);
+		/** Select a stepped control law and binary32 detector. Zero
+		 * steps restores continuous gain and the original arithmetic. */
+		void set_gain_grid (uint32_t steps_per_octave, double octave_db);
 		void run (float* left, float* right, float* out_left, float* out_right, uint32_t count);
 
 	private:
@@ -377,6 +380,9 @@ namespace ARDOUR { namespace DSP {
 		double _attack = 0, _release = 0;
 		double _above = 0, _above_slope = 0, _below = 0, _below_slope = 0;
 		double _log2[4] = {}, _exp2[4] = {};
+		double _octave_db = 6.020599913279624;
+		uint32_t _steps = 0;
+		float _input_trim = 1.f, _output_trim = 1.f;
 		bool _custom_log = false, _custom_exp = false;
 		double knee (double excess) const;
 		double level (double power) const;

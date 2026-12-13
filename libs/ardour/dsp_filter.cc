@@ -572,6 +572,8 @@ LinkedDynamics::set_coefficients (double attack, double release)
 void
 LinkedDynamics::set_levels (double input, double output, double amount, double width)
 {
+	_input_trim  = static_cast<float> (input);
+	_output_trim = static_cast<float> (output);
 	_input  = .5 * input * input;
 	_gain   = input * output;
 	_amount = amount;
@@ -607,6 +609,13 @@ LinkedDynamics::set_exp2 (double a, double b, double c, double d)
 	_custom_exp = true;
 }
 
+void
+LinkedDynamics::set_gain_grid (uint32_t steps, double octave_db)
+{
+	_steps = isfinite_local (octave_db) && octave_db > 0. && steps <= (1u << 24) ? steps : 0;
+	_octave_db = _steps ? octave_db : 6.020599913279624;
+}
+
 inline double
 LinkedDynamics::knee (double x) const
 {
@@ -625,12 +634,12 @@ LinkedDynamics::level (double power) const
 {
 	power = std::max (1.e-15, power);
 	if (!_custom_log) {
-		return 10. * std::log10 (power);
+		return _steps ? .5 * _octave_db * std::log2 (power) : 10. * std::log10 (power);
 	}
 	int exponent;
 	const double x = std::frexp (std::sqrt (power), &exponent) * 2. - 1.;
 	const double f = _log2[0] + x * (_log2[1] + x * (_log2[2] + x * _log2[3]));
-	return 6.020599913279624 * (exponent - 1 + f);
+	return _octave_db * (exponent - 1 + f);
 }
 
 inline double
@@ -639,7 +648,10 @@ LinkedDynamics::gain (double db) const
 	if (db == 0) {
 		return 1.;
 	}
-	const double octaves = std::min (100., std::max (-100., db / 6.020599913279624));
+	double octaves = std::min (100., std::max (-100., db / _octave_db));
+	if (_steps) {
+		octaves = std::nearbyint (octaves * _steps) / _steps;
+	}
 	if (!_custom_exp) {
 		return std::exp2 (octaves);
 	}
@@ -653,6 +665,26 @@ void
 LinkedDynamics::run (float* left, float* right, float* out_left, float* out_right, uint32_t count)
 {
 	CrossoverDenormals guard;
+	if (_steps) {
+		// The measured control path rounds both time constants before
+		// computing their complements. Keep trims outside dynamic gain.
+		const float attack  = static_cast<float> (_attack);
+		const float release = static_cast<float> (_release);
+		for (uint32_t i = 0; i < count; ++i) {
+			const float l = left[i] * _input_trim;
+			const float r = right[i] * _input_trim;
+			const float power = .5f * (l * l + r * r);
+			const float retain = power > _power ? attack : release;
+			_power = std::fma (retain, _power, (1.f - retain) * power);
+			const double db = level (_power);
+			const double above = _above_slope * knee (db - _above);
+			const double below = _below_slope * knee (_below - db);
+			const float scale = static_cast<float> (gain (_amount * (above + below)));
+			out_left[i]  += l * scale * _output_trim;
+			out_right[i] += r * scale * _output_trim;
+		}
+		return;
+	}
 	for (uint32_t i = 0; i < count; ++i) {
 		const double l = left[i];
 		const double r = right[i];

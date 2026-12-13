@@ -3668,6 +3668,7 @@ LuaBindings::common (lua_State* L)
 		.addFunction ("set_curve", &DSP::LinkedDynamics::set_curve)
 		.addFunction ("set_log2", &DSP::LinkedDynamics::set_log2)
 		.addFunction ("set_exp2", &DSP::LinkedDynamics::set_exp2)
+		.addFunction ("set_gain_grid", &DSP::LinkedDynamics::set_gain_grid)
 		.addFunction ("run", &DSP::LinkedDynamics::run)
 		.endClass ()
 
