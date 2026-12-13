@@ -76,6 +76,22 @@ private:
 	std::unique_ptr<State> _state;
 };
 
+/** Stereo expansion with sample-rate gain refinement. The centered
+ * correction fits within the existing 3072-frame detector latency.
+ */
+class LIBARDOUR_API SampleTransientGain {
+public:
+	SampleTransientGain ();
+	~SampleTransientGain ();
+	bool load (DspShm& envelope, DspShm& detail);
+	void reset ();
+	void process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount);
+
+private:
+	struct State;
+	std::unique_ptr<State> _state;
+};
+
 /** Minimum-phase resonance attenuation using a stereo-linked 160-band
  * detector. Fixed latency of 2048 frames, including look-ahead and overlap.
  */

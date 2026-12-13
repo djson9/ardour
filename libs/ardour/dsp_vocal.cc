@@ -628,6 +628,142 @@ struct AdaptiveTransientGain::State : TransientDetector<24, false> {};
 struct HistoryTransientGain::State : TransientDetector<64, true> {};
 struct SubframeTransientGain::State : TransientDetector<64, true, true> {};
 
+struct SampleTransientGain::State : TransientDetector<64, true, true> {
+	using Base = TransientDetector<64, true, true>;
+	using Layer = TimeLayer<32, 1, true>;
+	enum { Group = 4, Layers = 6, Radius = 8, Window = 2 * Radius + 1 };
+	static constexpr size_t lead = Lookahead + SubframeDetector::Ahead * Hop + SubframeDetector::Stride / 2;
+	static constexpr size_t offset = Group * ((1u << Layers) - 1) + Radius;
+	static_assert (Hop + lead + offset < Delay, "Sample refinement exceeds the detector latency");
+	static_assert (Hop % Group == 0 && lead % Group == 0, "Misaligned detector group");
+
+	Affine<8 * Group, 32> project;
+	std::array<Layer, Layers> temporal;
+	Affine<32, Group> detail;
+	std::array<float, Window> changes {};
+	float last_l = 0.f, last_r = 0.f;
+	double sum = 0.;
+
+	State ()
+	{
+		for (size_t i = 0; i < temporal.size (); ++i) {
+			temporal[i].init (1u << i);
+		}
+	}
+
+	void reset ()
+	{
+		Base::reset ();
+		last_l = last_r = 0.f;
+		sum = 0.;
+		changes.fill (0.f);
+		for (auto& layer : temporal) {
+			layer.clear ();
+		}
+	}
+
+	bool load (DspShm& envelope, DspShm& data)
+	{
+		if (!check_model (data, project.count + Layers * Layer::count + detail.count) || !Base::load (envelope)) {
+			return false;
+		}
+		float const* p = data.to_float (0);
+		project.load (p);
+		for (auto& layer : temporal) {
+			layer.load (p);
+		}
+		detail.load (p);
+		reset ();
+		return true;
+	}
+
+	void refine (size_t pos, uint64_t frame)
+	{
+		decltype (project)::Input features;
+		float* dst = features.data ();
+		for (size_t i = 0; i < Group; ++i) {
+			const float l = input[0][pos + i];
+			const float r = input[1][pos + i];
+			const float peak = std::max (std::abs (l), std::abs (r));
+			*dst++ = l;
+			*dst++ = r;
+			*dst++ = .5f * std::abs (l + r);
+			*dst++ = std::abs (l - r);
+			*dst++ = std::abs (l - last_l) + std::abs (r - last_r);
+			*dst++ = peak;
+			*dst++ = peak * peak;
+			*dst++ = boost[pos + i];
+			last_l = l;
+			last_r = r;
+		}
+
+		Layer::Row state;
+		state[0] = project.map (features);
+		for (auto& v : state[0]) {
+			v = std::tanh (v);
+		}
+		// Each centered layer needs a future input. Only pass completed
+		// rows to the next layer, including after a transport reset.
+		for (auto& layer : temporal) {
+			layer.push (state, frame);
+			if (frame < layer.dilation) {
+				return;
+			}
+			frame -= layer.dilation;
+		}
+		auto const change = detail.map (state[0]);
+		for (size_t i = 0; i < Group; ++i) {
+			const uint64_t sample = frame * Group + i;
+			const size_t head = sample % Window;
+			float const value = std::tanh (change[i]);
+			sum += static_cast<double> (value) - changes[head];
+			changes[head] = value;
+			if (sample < Radius) {
+				continue;
+			}
+			// Subtract the local mean so that the slower envelope
+			// remains under the control of the 16-sample detector.
+			const float center = changes[(head + Window - Radius) % Window];
+			const float correction = center - static_cast<float> (sum / Window);
+			const size_t idx = (pos + i + Delay - offset) % Delay;
+			const float gain = boost[idx];
+			boost[idx] = limited (gain + correction * (gain + .005f), 1.62f);
+		}
+	}
+
+	void measure ()
+	{
+		Base::measure ();
+		for (size_t i = 0; i < Hop; i += Group) {
+			if (clock + i >= Hop + lead) {
+				const uint64_t first = clock + i - Hop - lead;
+				refine (first % Delay, first / Group);
+			}
+		}
+	}
+};
+
+SampleTransientGain::SampleTransientGain () : _state (new State) {}
+SampleTransientGain::~SampleTransientGain () = default;
+
+bool
+SampleTransientGain::load (DspShm& model, DspShm& detail)
+{
+	return _state->load (model, detail);
+}
+
+void
+SampleTransientGain::reset ()
+{
+	_state->reset ();
+}
+
+void
+SampleTransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
+{
+	transient_process (*_state, left, right, out_l, out_r, count, amount);
+}
+
 AdaptiveTransientGain::AdaptiveTransientGain () : _state (new State) {}
 AdaptiveTransientGain::~AdaptiveTransientGain () = default;
 
