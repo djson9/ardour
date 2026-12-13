@@ -1620,6 +1620,112 @@ FeedbackCompressor::process (float* left, float* right, float* out_l, float* out
 	}
 }
 
+AnalogClip::AnalogClip ()
+	: _oversample (true)
+{
+	reset ();
+	set_controls (0., 0., 0., 1., true);
+}
+
+void
+AnalogClip::reset ()
+{
+	for (uint32_t i = 0; i < 2; ++i) {
+		_up[i] = _down[i] = HalfBand {};
+	}
+	std::fill_n (_dry, 3, 0.f);
+	std::fill_n (_driven, 3, 0.f);
+	_pos = 0;
+}
+
+void
+AnalogClip::set_controls (double drive_db, double slope_db, double output_db, double wet, bool oversample)
+{
+	_drive_db = isfinite_local (drive_db) ? drive_db : 0.;
+	_slope_db = isfinite_local (slope_db) ? slope_db : 0.;
+	_gain = LookaheadLimiter::coefficient (output_db);
+	_wet = isfinite_local (wet) ? static_cast<float> (std::max (0., std::min (1., wet))) : 1.f;
+	if (oversample && !_oversample) {
+		// A bypassed interpolation bank must not replay a stale tail.
+		for (uint32_t i = 0; i < 2; ++i) {
+			_up[i] = _down[i] = HalfBand {};
+		}
+	}
+	_oversample = oversample;
+}
+
+float
+AnalogClip::HalfBand::phase (float sample, uint32_t branch)
+{
+	// Four-section equiripple half-band design, pass edge 0.9 of the
+	// original Nyquist frequency. Keep the products separately rounded.
+	static const float a[] = { .12073211751675426f, .39036218723450034f, .6632020224193993f, .8907868326534983f };
+	for (uint32_t k = branch; k < 4; k += 2) {
+		const volatile float ax = a[k] * sample;
+		const float y = state[k] + ax;
+		const volatile float ay = a[k] * y;
+		state[k] = sample - ay;
+		sample = y;
+	}
+	return sample;
+}
+
+float
+AnalogClip::HalfBand::decimate (float even, float odd)
+{
+	const float result = (phase (even, 0) + previous) * .5f;
+	previous = phase (odd, 1);
+	return result;
+}
+
+float
+AnalogClip::shape (float sample)
+{
+	const float x = std::min (2.f, std::abs (sample));
+	if (x <= .7079f) {
+		return sample;
+	}
+	// Quartic inferred from an independent linear sweep. Each operation
+	// rounds once. In particular the flat tail is the polynomial at 2.
+	float y = std::fma (-.2274f, x, 1.5589f);
+	y = std::fma (y, x, -4.0289f);
+	y = std::fma (y, x, 4.6832f);
+	return std::copysign (std::fma (y, x, -1.0843f), sample);
+}
+
+float
+AnalogClip::inner (float sample)
+{
+	const float even = shape (_up[1].phase (sample, 0));
+	const float odd  = shape (_up[1].phase (sample, 1));
+	return _down[0].decimate (even, odd);
+}
+
+void
+AnalogClip::run (float* input, float* output, uint32_t count)
+{
+	CrossoverDenormals guard;
+	const float drive = LookaheadLimiter::coefficient (_drive_db);
+	for (uint32_t i = 0; i < count; ++i) {
+		const float x = input[i];
+		const float driven = x * (_slope_db == 0. ? drive : LookaheadLimiter::coefficient (_drive_db + i * _slope_db));
+		float processed;
+		if (_oversample) {
+			// The inner bank sees two consecutive samples per input frame.
+			const float even = inner (_up[0].phase (driven, 0));
+			const float odd  = inner (_up[0].phase (driven, 1));
+			processed = _down[1].decimate (even, odd);
+		} else {
+			processed = shape (_driven[_pos]);
+		}
+		const float dry = _dry[_pos];
+		_dry[_pos] = x;
+		_driven[_pos] = driven;
+		_pos = (_pos + 1) % 3;
+		output[i] = _wet == 1.f ? processed * _gain : dry * (1.f - _wet) + processed * (_gain * _wet);
+	}
+}
+
 CubicWaveshaper::CubicWaveshaper (double knee, double density, uint32_t points, uint32_t factor, uint32_t delay)
 	: _knee (isfinite_local (knee) && knee > 0. ? knee : 0.)
 	, _density (isfinite_local (density) && density > 0. ? density : 1.)

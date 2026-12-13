@@ -638,6 +638,32 @@ namespace ARDOUR { namespace DSP {
 		double _fast, _slow, _last, _older, _third, _current;
 	};
 
+	/** Mono soft clipper with two optional 2x allpass stages. One instance
+	 * per channel. Both modes have a fixed latency of three frames.
+	 */
+	class LIBARDOUR_API AnalogClip {
+	public:
+		AnalogClip ();
+		void reset ();
+		void set_controls (double drive_db, double slope_db, double output_db, double wet, bool oversample);
+		void run (float* input, float* output, uint32_t count);
+
+	private:
+		struct HalfBand {
+			float state[4];
+			float previous;
+			float phase (float sample, uint32_t branch);
+			float decimate (float even, float odd);
+		};
+		static float shape (float sample);
+		float inner (float sample);
+		HalfBand _up[2], _down[2];
+		double _drive_db, _slope_db;
+		float _gain, _wet, _dry[3], _driven[3];
+		uint32_t _pos;
+		bool _oversample;
+	};
+
 	/** Odd-symmetric waveshaper with a linear region and a cubic Hermite
 	 * transition to a constant ceiling. Abscissas are uniformly spaced.
 	 * filter-in -> shape -> filter-out remains under the script's control.
