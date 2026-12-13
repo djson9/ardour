@@ -274,8 +274,8 @@ LookaheadLimiter::normalized_db (double db)
 float
 LookaheadLimiter::coefficient (double db)
 {
-	// An isolated gain sweep resolves 2^17 steps per octave. Constrain
-	// the fitted fourth-order curve to give exactly 1 and 2 at its ends.
+	// An isolated gain sweep resolves 2^17 steps per octave. Each Horner
+	// stage has one binary32 rounding, including the final offset.
 	if (!isfinite_local (db)) {
 		return 1.f;
 	}
@@ -286,9 +286,11 @@ LookaheadLimiter::coefficient (double db)
 	const float octaves = decades * 3.321928094887362f;
 	const double value = std::nearbyint (octaves * 131072.) / 131072.;
 	const double octave = std::floor (value);
-	const double f = value - octave;
-	const double linear = 1. + f * (.69305014 + f * (.24128735 + f * (.05217463 + f * .01348788)));
-	return static_cast<float> (std::ldexp (linear, static_cast<int> (octave)));
+	const float f = static_cast<float> (value - octave);
+	float linear = std::fma (f, .013487903401255608f, .05217450112104416f);
+	linear = std::fma (f, linear, .2412874847650528f);
+	linear = std::fma (f, linear, .6930500864982605f);
+	return std::ldexp (std::fma (f, linear, 1.f), static_cast<int> (octave));
 }
 
 void
@@ -323,7 +325,10 @@ LookaheadLimiter::tick (Channel& c, float input, float peak)
 	// unity. Only clear the last two float steps after sustained silence.
 	if (_release <= .8) {
 		const float last = static_cast<float> (c.gain);
-		const float next = last + (1.f - last) * (1.f - static_cast<float> (_release));
+		// Keep the release increment separate from the accumulator. A
+		// fused operation changes the next gain on some short transients.
+		const volatile float increment = (1.f - last) * (1.f - static_cast<float> (_release));
+		const float next = last + increment;
 		c.gain = std::min (target, next);
 	} else {
 		c.gain = std::min<double> (target, 1. - (1. - c.gain) * _release);
@@ -332,16 +337,19 @@ LookaheadLimiter::tick (Channel& c, float input, float peak)
 		c.gain = 1.;
 	}
 
-	// Two box filters make the triangular gain window. Accumulate the
-	// reduction in double so that an old peak leaves no audible DC bias.
-	const double reduction = 1. - c.gain;
-	c.sum_a += reduction - c.first[_tap];
-	c.first[_tap] = reduction;
-	const double a = c.sum_a / _width;
-	c.sum_b += a - c.second[_tap];
-	c.second[_tap] = a;
-	const double smoothed = static_cast<float> (c.sum_b) * static_cast<double> (_inverse_width);
-	const float scale = static_cast<float> (std::min (1., std::max (0., 1. - smoothed)));
+	// Two running means form a triangle. Normalize each gain *before*
+	// summation, rounding the product and the intermediate gain to float.
+	// Store deviations from the unity term so a quiet window is exact.
+	const volatile float first_product = static_cast<float> (c.gain) * _inverse_width;
+	const double first = _inverse_width - first_product;
+	c.sum_a += first - c.first[_tap];
+	c.first[_tap] = first;
+	const float intermediate = static_cast<float> (1. - c.sum_a);
+	const volatile float second_product = intermediate * _inverse_width;
+	const double second = static_cast<double> (_inverse_width) - second_product;
+	c.sum_b += second - c.second[_tap];
+	c.second[_tap] = second;
+	const float scale = static_cast<float> (std::min (1., std::max (0., 1. - c.sum_b)));
 	const float result = c.audio[_pos] * scale;
 	c.audio[_pos] = input;
 	return std::max (-_ceiling, std::min (_ceiling, result));

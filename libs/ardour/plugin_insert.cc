@@ -1874,12 +1874,22 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 		double x = (double) frame / half - 1.0;
 		return 0.5 + x * (1.0 - 0.5 * std::abs (x));
 	};
+	auto control_db = [this] (double db) {
+		return _source_smooth_gain ? DSP::LookaheadLimiter::normalized_db (db) : db;
+	};
 
 	samplepos_t pos = start;
 	while (pos < end) {
 		samplepos_t stop = end;
+		samplepos_t anchor = pos - step;
+		samplepos_t next = pos + step;
+		auto interval = [&] (samplepos_t knot) {
+			anchor = std::max (anchor, knot);
+			next = std::min (next, knot + step);
+			stop = std::min (stop, next);
+		};
 		auto left = list.begin ();
-		double value = (*left)->value;
+		double value = control_db ((*left)->value);
 		double slope = 0.0;
 		for (auto right = std::next (left); right != list.end (); left = right++) {
 			const samplepos_t a = std::ceil ((*left)->when.superclocks () / ticks);
@@ -1887,7 +1897,9 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 				break;
 			}
 			const samplepos_t b = std::ceil ((*right)->when.superclocks () / ticks);
-			const double delta = (*right)->value - (*left)->value;
+			const double from = control_db ((*left)->value);
+			const double to = control_db ((*right)->value);
+			const double delta = to - from;
 			if (delta == 0.0) {
 				continue;
 			}
@@ -1902,7 +1914,7 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 					const double d = delta * (ease (k + step) - y) / step;
 					value += delta * y + d * (pos - first - k);
 					slope += d;
-					stop = std::min (stop, first + k + step);
+					interval (first + k);
 				} else {
 					value += delta;
 				}
@@ -1911,13 +1923,14 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 				// Averaging each over a symmetric 192-frame window turns
 				// the corners into parabolas. Interpolate four frames at
 				// a time, always relative to the knot, even after a seek.
-				const double scale = delta / (b - a);
+				const double change = (*right)->value - (*left)->value;
+				const double scale = change / (b - a);
 				const samplepos_t x0 = pos - a - 1;
 				// Restart interpolation before the control traverses 1/128
 				// of its normalized 48 dB range, or after 65536 frames.
 				// Derive the same anchors after a seek or a buffer split.
 				if (x0 >= half && x0 < b - a - half) {
-					const double limit = std::ceil ((b - a) * .375 / std::abs (delta)) - 1.;
+					const double limit = std::ceil ((b - a) * .375 / std::abs (change)) - 1.;
 					const samplecnt_t span = static_cast<samplecnt_t> (std::max (1., std::min (65536., limit)));
 					const samplecnt_t lo = half + ((x0 - half) / span) * span;
 					const samplecnt_t hi = std::min<samplecnt_t> (lo + span, b - a - 1);
@@ -1925,7 +1938,7 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 					const double v0 = DSP::LookaheadLimiter::normalized_db (static_cast<float> (origin + lo * scale));
 					const double v1 = DSP::LookaheadLimiter::normalized_db (static_cast<float> (origin + hi * scale));
 					const double rate = (v1 - v0) / (hi - lo);
-					value += v0 - origin + (x0 - lo) * rate;
+					value += v0 - from + (x0 - lo) * rate;
 					slope += rate;
 					stop = std::min (stop, std::min (a + 1 + hi, b + 1 - half));
 					continue;
@@ -1942,14 +1955,28 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 						const double d = (2. * k + step) / (4. * half);
 						value += rate * ((double) k * k / (4. * half) + d * (x + half - k));
 						slope += rate * d;
-						stop = std::min (stop, knot + 1 - half + k + step);
+						interval (knot + 1 - half + k);
 					}
 				};
 				if (pos >= b + 1 + half) {
 					value += delta;
+				} else if (b - a < 2 * half) {
+					const double rate = delta / (b - a);
+					corner (a, rate);
+					corner (b, -rate);
+				} else if (x0 < half) {
+					// Estimate the entering tangent in the normalized control
+					// domain over one reference block. Keep it independent of
+					// the current audio engine's process buffer size.
+					const samplecnt_t span = std::min<samplecnt_t> (1024, b - a);
+					const double rate = (control_db ((*left)->value + span * scale) - from) / span;
+					corner (a, rate);
 				} else {
-					corner (a, scale);
-					corner (b, -scale);
+					const samplecnt_t span = std::min<samplecnt_t> (1024, b - a);
+					const double rate = (to - control_db ((*right)->value - span * scale)) / span;
+					value += delta + rate * (pos - b - 1);
+					slope += rate;
+					corner (b, -rate);
 				}
 			} else if (pos < a) {
 				stop = std::min (stop, a);
@@ -1961,6 +1988,14 @@ PluginInsert::run_source_gain (AutomationControl& control, BufferSet& bufs, samp
 			} else {
 				value += delta;
 			}
+		}
+		if (_source_smooth_gain && anchor > pos - step) {
+			// Round each corner point once, after summing incident
+			// segments. Recreate both endpoints for a mid-step seek.
+			const double v0 = control_db (value - (pos - anchor) * slope);
+			const double v1 = control_db (value + (next - pos) * slope);
+			slope = (v1 - v0) / (next - anchor);
+			value = v0 + (pos - anchor) * slope;
 		}
 		control.set_value_unchecked (value);
 		if (slope != 0.0) {
