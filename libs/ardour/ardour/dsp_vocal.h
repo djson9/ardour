@@ -44,6 +44,22 @@ private:
 	std::unique_ptr<State> _state;
 };
 
+/** Transient expansion conditioned on recent levels and clipping. The gain
+ * is shared by the two channels, with 3072 frames of latency at 48 kHz.
+ */
+class LIBARDOUR_API HistoryTransientGain {
+public:
+	HistoryTransientGain ();
+	~HistoryTransientGain ();
+	bool load (DspShm&);
+	void reset ();
+	void process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount);
+
+private:
+	struct State;
+	std::unique_ptr<State> _state;
+};
+
 /** Minimum-phase resonance attenuation using a stereo-linked 160-band
  * detector. Fixed latency of 2048 frames, including look-ahead and overlap.
  */

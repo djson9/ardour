@@ -272,11 +272,14 @@ TransientGain::process (float* left, float* right, float* out_l, float* out_r, u
 
 // Measure relative peaks and spectral balance on the input. The model
 // operates at 750 Hz and has no transport or file-position input.
-struct AdaptiveTransientGain::State {
-	enum { Hop = 64, Delay = 3072, Width = 24, Hold = 300, Lookahead = 31 * Hop };
+namespace ARDOUR { namespace DSP {
+
+template <size_t Width, bool History>
+struct TransientDetector {
+	enum { Hop = 64, Delay = 3072, Hold = 300, Lookahead = 31 * Hop };
 	typedef TimeLayer<Width, 1> Layer;
 	typedef std::array<double, 12> Statistics;
-	typedef Affine<68, Width> Projection;
+	typedef Affine<History ? 128 : 68, Width> Projection;
 
 	Projection start;
 	std::array<Layer, 5> layers;
@@ -290,9 +293,11 @@ struct AdaptiveTransientGain::State {
 	std::array<double, Hold> peaks;
 	std::array<Statistics, 4> smoothed;
 	double decay[4];
+	std::array<Statistics, History ? 4 : 0> long_average;
+	std::array<double, History ? 4 : 0> long_decay;
 	double low[2], previous[2], difference[2];
 
-	State () : ready (false)
+	TransientDetector () : ready (false)
 	{
 		static_assert (Lookahead + 3 * Hop < Delay, "Transient detector exceeds the available latency");
 		for (size_t i = 0; i < layers.size (); ++i) {
@@ -301,6 +306,10 @@ struct AdaptiveTransientGain::State {
 		double const ms[] = { 20., 160., 650., 3200. };
 		for (size_t i = 0; i < smoothed.size (); ++i) {
 			decay[i] = std::exp (-double (Hop) / (48. * ms[i]));
+		}
+		double const seconds[] = { 9., 22., 37., 75. };
+		for (size_t i = 0; i < long_average.size (); ++i) {
+			long_decay[i] = std::exp (-double (Hop) / (48000. * seconds[i]));
 		}
 		reset ();
 	}
@@ -316,6 +325,7 @@ struct AdaptiveTransientGain::State {
 		}
 		peaks.fill (0.);
 		smoothed.fill (Statistics {});
+		long_average.fill (Statistics {});
 		for (size_t ch = 0; ch < 2; ++ch) {
 			low[ch] = previous[ch] = difference[ch] = 0.;
 		}
@@ -343,7 +353,7 @@ struct AdaptiveTransientGain::State {
 		return a * a * (3. - 2. * a);
 	}
 
-	Statistics statistics (size_t pos, uint64_t frame)
+	Statistics statistics (size_t pos, uint64_t frame, Statistics& absolute)
 	{
 		// Normalize against a trailing 400 ms peak, with a floor so that
 		// low-level signals retain their absolute level.
@@ -379,7 +389,29 @@ struct AdaptiveTransientGain::State {
 				result[9] += fraction (level, .7, .2);
 				result[10] += fraction (level, .9, .075);
 				result[11] += fraction (level, .977, .023);
+				if constexpr (History) {
+					const double amplitude = std::abs (x);
+					absolute[9] += fraction (amplitude, .9, .08);
+					absolute[10] += fraction (amplitude, .985, .0149);
+					absolute[11] += fraction (amplitude, .9999, .0001);
+				}
 			}
+		}
+		if constexpr (History) {
+			// Absolute measurements survive normalization by the trailing
+			// peak. Reuse the sums before scaling them for the first bank.
+			absolute[0] = result[0] / (2. * Hop * .07);
+			absolute[1] = result[2] / (2. * Hop * .015);
+			absolute[2] = result[4] / (2. * Hop * .01);
+			absolute[3] = result[3] / (2. * Hop * .017);
+			absolute[4] = result[7] / (2. * Hop * .015);
+			absolute[5] = peak * peak / .48;
+			absolute[6] = fraction (peak, .7, .2) / .35;
+			absolute[7] = fraction (peak, .9, .08) / .15;
+			absolute[8] = fraction (peak, .982, .017) / .06;
+			absolute[9] /= 2. * Hop * .012;
+			absolute[10] /= 2. * Hop * .005;
+			absolute[11] /= 2. * Hop * .004;
 		}
 		for (size_t j = 0; j < result.size (); ++j) {
 			result[j] /= 2. * Hop;
@@ -396,9 +428,10 @@ struct AdaptiveTransientGain::State {
 	{
 		size_t const pos = (clock - Hop) % Delay;
 		uint64_t const frame = clock / Hop - 1;
-		Statistics const raw = statistics (pos, frame);
+		Statistics absolute {};
+		Statistics const raw = statistics (pos, frame, absolute);
 		double const norm[] = { .07, .06, .015, .017, .01, .01, .5, .015 };
-		Projection::Input features;
+		typename Projection::Input features;
 		for (size_t j = 0; j < 8; ++j) {
 			double const power = raw[j] / norm[j];
 			features[j] = std::sqrt (power);
@@ -414,7 +447,17 @@ struct AdaptiveTransientGain::State {
 				features[20 + 12 * k + j] = j < 8 ? .36 * std::log (avg[j] / norm[j] + .001) : 4. * std::sqrt (avg[j]);
 			}
 		}
-		Layer::Row state;
+		if constexpr (History) {
+			for (size_t j = 0; j < absolute.size (); ++j) {
+				features[68 + j] = std::log1p (15. * absolute[j]) / 1.62;
+				for (size_t k = 0; k < long_average.size (); ++k) {
+					double& value = long_average[k][j];
+					value = long_decay[k] * value + (1. - long_decay[k]) * absolute[j];
+					features[80 + 12 * k + j] = std::log1p (15. * value) / 1.62;
+				}
+			}
+		}
+		typename Layer::Row state;
 		state[0] = start.map (features);
 		for (auto& v : state[0]) {
 			v = std::tanh (v);
@@ -423,7 +466,8 @@ struct AdaptiveTransientGain::State {
 			layer.push (state, frame);
 		}
 		float const logit = end.map (state[0])[0] * 2.f;
-		float const gain = limited (.1f * std::log1p (std::exp (std::min (logit, 15.f))), 1.5f);
+		constexpr float max_gain = History ? 1.62f : 1.5f;
+		float const gain = limited (.1f * std::log1p (std::exp (std::min (logit, 10.f * max_gain))), max_gain);
 		size_t const first = (pos + Delay - Lookahead - Hop / 2) % Delay;
 		for (size_t i = 0; i < Hop; ++i) {
 			boost[(first + i) % Delay] = last + (gain - last) * ((i + .5f) / Hop);
@@ -431,6 +475,11 @@ struct AdaptiveTransientGain::State {
 		last = gain;
 	}
 };
+
+}} // namespace ARDOUR::DSP
+
+struct AdaptiveTransientGain::State : TransientDetector<24, false> {};
+struct HistoryTransientGain::State : TransientDetector<64, true> {};
 
 AdaptiveTransientGain::AdaptiveTransientGain () : _state (new State) {}
 AdaptiveTransientGain::~AdaptiveTransientGain () = default;
@@ -449,6 +498,27 @@ AdaptiveTransientGain::reset ()
 
 void
 AdaptiveTransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
+{
+	transient_process (*_state, left, right, out_l, out_r, count, amount);
+}
+
+HistoryTransientGain::HistoryTransientGain () : _state (new State) {}
+HistoryTransientGain::~HistoryTransientGain () = default;
+
+bool
+HistoryTransientGain::load (DspShm& model)
+{
+	return _state->load (model);
+}
+
+void
+HistoryTransientGain::reset ()
+{
+	_state->reset ();
+}
+
+void
+HistoryTransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
 {
 	transient_process (*_state, left, right, out_l, out_r, count, amount);
 }
