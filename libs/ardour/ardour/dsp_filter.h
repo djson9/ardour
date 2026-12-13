@@ -515,6 +515,43 @@ namespace ARDOUR { namespace DSP {
 		double _s1, _s2;
 	};
 
+	/** Release and retrigger gains, indexed by remaining output frames.
+	 * Build these curves at setup time. One curve can be shared by many
+	 * voices and zones, including different transpositions.
+	 */
+	class LIBARDOUR_API OneShotEnvelope {
+	public:
+		OneShotEnvelope (uint32_t tail, uint32_t fade);
+		bool set_release (uint32_t remaining, double value);
+		bool set_retrigger (uint32_t remaining, double value);
+
+	private:
+		friend class OneShotMixer;
+		std::vector<double> _release, _retrigger;
+	};
+
+	/** Accumulate stereo one-shots between MIDI events. The script owns
+	 * the samples, voice lifetimes, pitch, pan and envelope selection.
+	 * No pointers into the script survive a call. Only setup allocates.
+	 */
+	class LIBARDOUR_API OneShotMixer {
+	public:
+		explicit OneShotMixer (uint32_t capacity);
+		bool clear (uint32_t frames);
+		void levels (double left, double right, bool branch, double gain);
+		void envelope (uint32_t attack, uint64_t played, uint64_t remaining, uint32_t fade);
+		double mix (DspShm& left, DspShm& right, OneShotEnvelope const& curve,
+		            uint32_t offset, uint32_t frames, double position, double step);
+		bool write (float* left, float* right, uint32_t frames) const;
+
+	private:
+		std::vector<double> _left, _right;
+		uint32_t _frames, _attack, _fade;
+		uint64_t _played, _remaining;
+		double _gain_l, _gain_r, _gain;
+		bool _branch;
+	};
+
 	/** Odd-symmetric waveshaper with a linear region and a cubic Hermite
 	 * transition to a constant ceiling. Abscissas are uniformly spaced.
 	 * filter-in -> shape -> filter-out remains under the script's control.

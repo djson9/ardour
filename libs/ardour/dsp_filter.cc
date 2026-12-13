@@ -1070,6 +1070,151 @@ Biquad::run (float* data, const uint32_t n_samples)
 	}
 }
 
+OneShotEnvelope::OneShotEnvelope (uint32_t tail, uint32_t fade)
+	: _release (std::min (tail, 1u << 20), 1.)
+	, _retrigger (std::min (fade, 1u << 20), 1.)
+{}
+
+bool
+OneShotEnvelope::set_release (uint32_t remaining, double value)
+{
+	if (remaining == 0 || remaining > _release.size () || !isfinite_local (value)) {
+		return false;
+	}
+	_release[remaining - 1] = value;
+	return true;
+}
+
+bool
+OneShotEnvelope::set_retrigger (uint32_t remaining, double value)
+{
+	if (remaining == 0 || remaining > _retrigger.size () || !isfinite_local (value)) {
+		return false;
+	}
+	_retrigger[remaining - 1] = value;
+	return true;
+}
+
+OneShotMixer::OneShotMixer (uint32_t capacity)
+	: _left (std::min (capacity, 1u << 16))
+	, _right (_left.size ())
+	, _frames (0)
+	, _attack (0)
+	, _fade (0)
+	, _played (0)
+	, _remaining (0)
+	, _gain_l (1.)
+	, _gain_r (1.)
+	, _gain (1.)
+	, _branch (false)
+{}
+
+bool
+OneShotMixer::clear (uint32_t frames)
+{
+	_frames = 0;
+	if (frames > _left.size ()) {
+		return false;
+	}
+	std::fill_n (_left.begin (), frames, 0.);
+	std::fill_n (_right.begin (), frames, 0.);
+	_frames = frames;
+	return true;
+}
+
+void
+OneShotMixer::levels (double left, double right, bool branch, double gain)
+{
+	_gain_l = left;
+	_gain_r = right;
+	_branch = branch;
+	_gain = gain;
+}
+
+void
+OneShotMixer::envelope (uint32_t attack, uint64_t played, uint64_t remaining, uint32_t fade)
+{
+	_attack = attack;
+	_played = played;
+	_remaining = remaining;
+	_fade = fade;
+}
+
+double
+OneShotMixer::mix (DspShm& left, DspShm& right, OneShotEnvelope const& curve,
+                   uint32_t offset, uint32_t frames, double position, double step)
+{
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+	if (offset > _frames || frames > _frames - offset || _remaining < frames ||
+	    (_fade && (frames > _fade || _fade > curve._retrigger.size ())) ||
+	    !left.size () || left.size () != right.size () || position < 0. || step <= 0. ||
+	    !isfinite_local (position) || !isfinite_local (step)) {
+		return -1.;
+	}
+	const float* const l = left.to_float (0);
+	const float* const r = right.to_float (0);
+	for (uint32_t j = 0; j < frames && position < left.size (); ++j) {
+		const size_t i = static_cast<size_t> (position);
+		const double fraction = position - i;
+		float a = l[i];
+		float b = r[i];
+		if (fraction != 0.) {
+			/* Match the two rounding boundaries of the script, including
+			 * repeated reads of the last sample at lower pitches. */
+			const size_t k = i + 1 < left.size () ? i + 1 : i;
+			a = static_cast<float> ((1. - fraction) * a + static_cast<float> (fraction * l[k]));
+			b = static_cast<float> ((1. - fraction) * b + static_cast<float> (fraction * r[k]));
+		}
+		const uint64_t elapsed = _played + j;
+		const uint64_t left_in_voice = _remaining - j;
+		double amplitude = 1.;
+		if (elapsed < _attack) {
+			/* Keep a division, even when the compiler can hoist an
+			 * approximate reciprocal out of the voice loop. */
+			const volatile double denominator = std::max (1u, _attack - 1);
+			amplitude = static_cast<double> (elapsed) / denominator;
+		} else if (elapsed == 0 && !_attack) {
+			amplitude = .5;
+		}
+		if (left_in_voice <= curve._release.size ()) {
+			amplitude *= curve._release[left_in_voice - 1];
+		}
+		if (amplitude != 1.) {
+			a = static_cast<float> (a * amplitude);
+			b = static_cast<float> (b * amplitude);
+		}
+		if (_fade) {
+			const double fade = curve._retrigger[_fade - j - 1];
+			a = static_cast<float> (a * fade);
+			b = static_cast<float> (b * fade);
+		}
+		if (_branch) {
+			_left[offset + j]  += static_cast<float> (static_cast<float> (a * _gain_l) * _gain);
+			_right[offset + j] += static_cast<float> (static_cast<float> (b * _gain_r) * _gain);
+		} else {
+			_left[offset + j]  += a * _gain_l;
+			_right[offset + j] += b * _gain_r;
+		}
+		position += step;
+	}
+	return position;
+}
+
+bool
+OneShotMixer::write (float* left, float* right, uint32_t frames) const
+{
+	if (!left || !right || frames != _frames) {
+		return false;
+	}
+	for (uint32_t j = 0; j < frames; ++j) {
+		left[j] = static_cast<float> (_left[j]);
+		right[j] = static_cast<float> (_right[j]);
+	}
+	return true;
+}
+
 CubicWaveshaper::CubicWaveshaper (double knee, double density, uint32_t points, uint32_t factor, uint32_t delay)
 	: _knee (isfinite_local (knee) && knee > 0. ? knee : 0.)
 	, _density (isfinite_local (density) && density > 0. ? density : 1.)
