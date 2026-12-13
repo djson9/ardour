@@ -85,6 +85,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _source_preroll_limit (0)
 	, _bypass_port (UINT32_MAX)
 	, _inverted_bypass_enable (false)
+	, _source_smooth_bypass (false)
 	, _source_preroll_done (0)
 {
 	_stat_reset.store (0);
@@ -1723,11 +1724,20 @@ PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, sa
 			if (initial == target || when - change >= fade) {
 				return target;
 			}
+			if (_source_smooth_bypass) {
+				const double u = static_cast<double> (when - change) / fade;
+				return initial + (target - initial) * (u * u * (3. - 2. * u));
+			}
 			return initial + (target - initial) * static_cast<double> (when - change) / fade;
 		};
 		++event;
 		const samplepos_t first = start - (output ? latency : 0);
 		samplepos_t next = event == list.end () ? first + nframes : (*event)->when.samples ();
+		/* Warm the filter for one latency interval before it becomes
+		 * audible. A separate cursor handles repeated off points and a
+		 * wake-up in the block preceding the actual automation event. */
+		auto upcoming = event;
+		samplepos_t enable_at = first - 1;
 		for (pframes_t i = 0; i < nframes; ++i) {
 			const samplepos_t t = first + i;
 			while (next <= t) {
@@ -1743,6 +1753,17 @@ PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, sa
 			const double wet = level (t);
 			if (!output) {
 				if (target == 0. && wet == 0.) {
+					if (_source_smooth_bypass && latency) {
+						if (enable_at <= t) {
+							while (upcoming != list.end () && ((*upcoming)->value >= .5 || (*upcoming)->when.samples () <= t)) {
+								++upcoming;
+							}
+							enable_at = upcoming == list.end () ? first + nframes + latency : (*upcoming)->when.samples ();
+						}
+						if (enable_at <= t + latency) {
+							continue;
+						}
+					}
 					bufs.get_audio (0).data ()[i] = bufs.get_audio (1).data ()[i] = 0.f;
 				}
 			} else if (wet < 1.) {
@@ -3267,6 +3288,9 @@ PluginInsert::state () const
 		                   _source_gain_automation ? "live-gain-automation-port" :
 		                   _source_ramp_automation ? "live-filter-automation-port" : "live-vst3-automation-port";
 		node.set_property (port, _source_automation_port);
+		if (_source_smooth_bypass) {
+			node.set_property ("live-smooth-bypass", true);
+		}
 		if (_source_normalized_ramp) {
 			node.set_property ("live-normalized-ramp", true);
 			if (_source_curve_subframes) {
@@ -3347,6 +3371,8 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	const bool source_vst = type == ARDOUR::VST3 && node.get_property ("live-vst3-automation-port", source_port);
 	const bool source_bypass = type == ARDOUR::MacVST && _source_input_time && !_source_kickstart_mix &&
 	                           node.get_property ("live-bypass-automation-port", source_port);
+	_source_smooth_bypass = source_bypass && source_port >= 0 && source_port <= INT16_MAX &&
+	                        node.get_property ("live-smooth-bypass", flag) && flag;
 	_source_normalized_ramp = source_vst && node.get_property ("live-normalized-ramp", flag) && flag;
 	_source_curve_subframes = _source_normalized_ramp && node.get_property ("live-curve-subframes", flag) && flag;
 	_source_ramp_automation = false;
