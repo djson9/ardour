@@ -26,6 +26,7 @@
 #include "libardour-config.h"
 #endif
 
+#include <cmath>
 #include <string>
 
 #include "pbd/assert.h"
@@ -1727,8 +1728,12 @@ PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, sa
 				return target;
 			}
 			if (_source_smooth_bypass) {
-				const double u = static_cast<double> (when - change) / fade;
-				return initial + (target - initial) * (u * u * (3. - 2. * u));
+				/* The source uses a float step and a cubic ramp. Keep the
+				 * intermediate roundings when compiling with fast math. */
+				const volatile float u = static_cast<float> (when - change) * (1.f / fade);
+				const volatile float square = u * u;
+				const volatile float curve = square * (3.f - 2.f * u);
+				return std::fma (target - initial, static_cast<double> (curve), initial);
 			}
 			return initial + (target - initial) * static_cast<double> (when - change) / fade;
 		};
@@ -1772,7 +1777,15 @@ PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, sa
 				for (uint32_t ch = 0; ch < 2; ++ch) {
 					Sample& value = bufs.get_audio (ch).data ()[i];
 					const Sample source = dry.get_audio (ch).data ()[i];
-					value = wet == 0. ? source : source * (1. - wet) + value * wet;
+					if (wet == 0.) {
+						value = source;
+					} else if (_source_smooth_bypass) {
+						const float amount = static_cast<float> (wet);
+						const float dry_part = source * (1.f - amount);
+						value = std::fma (value, amount, dry_part);
+					} else {
+						value = source * (1. - wet) + value * wet;
+					}
 				}
 			}
 		}
