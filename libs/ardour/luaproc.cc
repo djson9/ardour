@@ -1050,6 +1050,35 @@ LuaProc::set_state (const XMLNode& node, int version)
 		set_parameter (port_id, value, 0);
 	}
 
+	/* Opt-in processors can declare their delay as soon as the session
+	 * controls are restored. This lets the graph compensate a complete
+	 * chain before any route runs. Runtime changes still use dsp_latency.
+	 */
+	if (_lua_latency) {
+		try {
+			luabridge::LuaRef initial = luabridge::getGlobal (lua.getState (), "dsp_initial_latency");
+			if (initial.isFunction ()) {
+				for (uint32_t i = 0; i < parameter_count (); ++i) {
+					if (parameter_is_control (i) && parameter_is_input (i)) {
+						_control_data[i] = _shadow_data[i];
+					}
+				}
+				luabridge::LuaRef result = initial ();
+				if (!result.isNumber ()) {
+					return -1;
+				}
+				double const frames = result.cast<double> ();
+				if (!(frames >= 0 && frames <= UINT32_MAX) || frames != floor (frames)) {
+					return -1;
+				}
+				_signal_latency = static_cast<samplecnt_t> (frames);
+			}
+		} catch (luabridge::LuaException const& e) {
+			PBD::warning << "LuaProc initial latency: " << e.what () << endmsg;
+			return -1;
+		}
+	}
+
 	return Plugin::set_state (node, version);
 }
 
