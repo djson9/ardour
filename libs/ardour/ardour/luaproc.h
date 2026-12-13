@@ -162,7 +162,8 @@ private:
 	std::string _script;
 	std::string _origin;
 	std::string _docs;
-	bool _lua_does_channelmapping;
+	enum class Callback : uint8_t { Tables, Map, Stereo };
+	Callback _callback;
 	bool _lua_has_inline_display;
 	bool _requires_fixed_sized_buffers;
 	bool _connect_all_audio_outputs;

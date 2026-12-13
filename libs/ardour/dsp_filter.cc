@@ -374,6 +374,180 @@ LookaheadLimiter::process (float* left, float* right, float* out_left, float* ou
 	_trim_db += count * _slope;
 }
 
+StereoDelay::StereoDelay (uint32_t maximum)
+	: _maximum (std::min (maximum, 1u << 20))
+	, _length (_maximum + 4096)
+	, _samples (2 * _length, 0.f)
+{
+}
+
+void
+StereoDelay::reset ()
+{
+	_write = 0;
+	std::fill (_samples.begin (), _samples.end (), 0.f);
+}
+
+bool
+StereoDelay::run (float* left, float* right, float* out_left, float* out_right, uint32_t frames, uint32_t delay)
+{
+	if (delay > _maximum) {
+		return false;
+	}
+
+	uint32_t read = (_write + _length - delay) % _length;
+	while (frames > 0) {
+		/* Store both inputs before writing either output. Stop before
+		 * overwriting any delayed samples the reader still needs. */
+		const uint32_t count = std::min (std::min (frames, _length - delay), _length - std::max (read, _write));
+		const size_t bytes = count * sizeof (float);
+		float* a = _samples.data ();
+		float* b = a + _length;
+		std::memcpy (a + _write, left, bytes);
+		std::memcpy (b + _write, right, bytes);
+		std::memcpy (out_left, a + read, bytes);
+		std::memcpy (out_right, b + read, bytes);
+		_write = (_write + count) % _length;
+		read = (read + count) % _length;
+		left += count;
+		right += count;
+		out_left += count;
+		out_right += count;
+		frames -= count;
+	}
+	return true;
+}
+
+StereoBlockGate::StereoBlockGate (uint32_t block)
+	: _block (std::max (1u, std::min (block, 1u << 20)))
+	, _samples (4 * _block, 0.f)
+{
+}
+
+void
+StereoBlockGate::reset (uint32_t phase)
+{
+	_pos = phase % _block;
+	_write = 0;
+	_pass = false;
+	_peak = _previous = 0.f;
+	std::fill (_samples.begin (), _samples.end (), 0.f);
+}
+
+void
+StereoBlockGate::run (float* left, float* right, float* out_left, float* out_right, uint32_t frames, double threshold, bool enabled)
+{
+	while (frames > 0) {
+		const uint32_t count = std::min (frames, _block - _pos);
+		const size_t bytes = count * sizeof (float);
+		float* dst = _samples.data () + _write + _pos;
+		float const* src = _samples.data () + (2 * _block - _write) + _pos;
+		_peak = ARDOUR::compute_peak (left, count, _peak);
+		_peak = ARDOUR::compute_peak (right, count, _peak);
+		std::memcpy (dst, left, bytes);
+		std::memcpy (dst + _block, right, bytes);
+		if (_pass || !enabled) {
+			std::memcpy (out_left, src, bytes);
+			std::memcpy (out_right, src + _block, bytes);
+		} else {
+			std::memset (out_left, 0, bytes);
+			std::memset (out_right, 0, bytes);
+		}
+		_pos += count;
+		if (_pos == _block) {
+			/* Bypass leaves the delay and detector running. */
+			_pass = _peak >= threshold || _previous >= threshold;
+			_previous = _peak;
+			_peak = 0.f;
+			_pos = 0;
+			_write = 2 * _block - _write;
+		}
+		left += count;
+		right += count;
+		out_left += count;
+		out_right += count;
+		frames -= count;
+	}
+}
+
+StereoWidth::StereoWidth (uint32_t maximum_delay, uint32_t groups, uint32_t block)
+	: _mid (std::min (maximum_delay, 1u << 20) + 1, 0.f)
+	, _groups (std::min (groups, 256u))
+	, _block (std::max (1u, block))
+{
+}
+
+bool
+StereoWidth::set_group (uint32_t index, uint32_t a, uint32_t b, bool pair, float weight)
+{
+	if (index >= _groups.size () || a >= _mid.size () || b >= _mid.size () || !isfinite_local (weight)) {
+		return false;
+	}
+	_groups[index] = { a, b, pair, weight };
+	return true;
+}
+
+void
+StereoWidth::reset (uint32_t phase)
+{
+	_pos = 0;
+	_phase = phase % _block;
+	std::fill (_mid.begin (), _mid.end (), 0.f);
+}
+
+void
+StereoWidth::run (float* left, float* right, float* out_left, float* out_right, uint32_t frames, float width, float generate)
+{
+#ifdef __clang__
+#pragma float_control (precise, on)
+#pragma clang fp contract (off)
+#endif
+	const uint32_t size = static_cast<uint32_t> (_mid.size ());
+	for (uint32_t i = 0; i < frames; ++i) {
+		const float l = left[i];
+		const float r = right[i];
+		const float mid = (l + r) * .5f;
+		_mid[_pos] = mid;
+
+		if (width == 0.f && generate == 0.f) {
+			out_left[i] = l;
+			out_right[i] = r;
+		} else {
+			const float side = (l - r) * .5f * (1.f + width);
+			float mix = 0.f;
+			if (generate != 0.f) {
+				/* Round each pair, multiplication and addition in binary32.
+				 * When a pair crosses the block edge its two contributions
+				 * are weighted separately in their respective passes. */
+				for (int prior = _phase < size - 1 ? 1 : 0; prior >= 0; --prior) {
+					const auto tap = [&] (uint32_t delay) -> float {
+						if ((delay > _phase) != (prior != 0)) {
+							return 0.f;
+						}
+						return _mid[(_pos < delay ? _pos + size : _pos) - delay];
+					};
+					for (auto const& group : _groups) {
+						const float sum = tap (group.a) + (group.pair ? tap (group.b) : 0.f);
+						/* A fused multiply-add changes the last bit on ARM
+						 * in builds with fast math, even with contract off. */
+						const volatile float term = group.weight * sum;
+						mix += term;
+					}
+				}
+			}
+			const float generated = generate * mix;
+			out_left[i] = (mid + side) + generated;
+			out_right[i] = (mid - side) - generated;
+		}
+		if (++_pos == size) {
+			_pos = 0;
+		}
+		if (++_phase == _block) {
+			_phase = 0;
+		}
+	}
+}
+
 void
 LinkedDynamics::reset (double power)
 {

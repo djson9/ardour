@@ -302,6 +302,60 @@ namespace ARDOUR { namespace DSP {
 		uint32_t _delay, _width, _pos = 0, _tap = 0, _silence = 0;
 	};
 
+	/** Integer stereo delay. The current tap may change on any callback.
+	 * Retain history even at zero delay. Buffers may be in place. */
+	class LIBARDOUR_API StereoDelay {
+	public:
+		explicit StereoDelay (uint32_t maximum);
+		void reset ();
+		bool run (float* left, float* right, float* out_left, float* out_right, uint32_t frames, uint32_t delay);
+
+	private:
+		uint32_t _maximum, _length, _write = 0;
+		std::vector<float> _samples;
+	};
+
+	/** Delay by one analysis block and gate both channels together. Pass the
+	 * whole block, including the onset, when it or its predecessor exceeds
+	 * threshold. The analysis grid is independent of the caller's buffers. */
+	class LIBARDOUR_API StereoBlockGate {
+	public:
+		explicit StereoBlockGate (uint32_t block);
+		void reset (uint32_t phase);
+		void run (float* left, float* right, float* out_left, float* out_right, uint32_t frames, double threshold, bool enabled);
+
+	private:
+		uint32_t _block, _write = 0, _pos = 0;
+		float _peak = 0.f, _previous = 0.f;
+		bool _pass = false;
+		std::vector<float> _samples;
+	};
+
+	/** Mid/side width with optional side synthesis from the recent mid
+	 * Each group weights one tap or the sum of two taps. Accumulate
+	 * taps from earlier blocks first, preserving operation order when
+	 * the host splits a block. Retuning delays preserves the history. */
+	class LIBARDOUR_API StereoWidth {
+	public:
+		StereoWidth (uint32_t maximum_delay, uint32_t groups, uint32_t block);
+		bool set_group (uint32_t index, uint32_t a, uint32_t b, bool pair, float weight);
+		void reset (uint32_t phase);
+		void run (float* left, float* right, float* out_left, float* out_right, uint32_t frames, float width, float generate);
+
+	private:
+		struct Group {
+			uint32_t a;
+			uint32_t b;
+			bool pair;
+			float weight;
+		};
+		std::vector<float> _mid;
+		std::vector<Group> _groups;
+		const uint32_t _block;
+		uint32_t _pos = 0;
+		uint32_t _phase = 0;
+	};
+
 	/** Stereo-linked RMS gain computer with independent slopes above
 	 * and below threshold. Adds the result into an existing stereo pair.
 	 * Optional cubic curves operate on one octave's normalized argument.

@@ -30,3 +30,39 @@ s_
 
 _-*.lua
  git ignores those. Intended for local/custom dev scripts or work in progress.
+
+Stereo DSP entry point in this fork
+-----------------------------------
+
+An audio-only DSP script with dsp_run may also implement
+  dsp_run_stereo (in_l, in_r, out_l, out_r, nframes, start, finish)
+
+For two inputs and two outputs without MIDI, Ardour passes four float
+buffers directly. They already include the host offset and may be in place.
+Use them only during this call. The last two arguments have the meanings
+of time.sample and time.sample_end. No time table is built on this path.
+Keep dsp_run for other layouts and hosts. The dsp_runmap interface is
+unchanged. A script needing tempo, meter or loop information should use
+the regular entry point with time_info enabled.
+
+Allocate the following ARDOUR.DSP objects in dsp_init. Their run methods
+accept the four audio buffers and nframes first.
+
+  StereoDelay (maximum_delay)
+    run takes an additional integer delay in frames. It returns false
+    before touching any samples if the delay exceeds the maximum.
+    reset clears the history. The script reports its own latency.
+
+  StereoBlockGate (block_frames)
+    run takes a linear peak threshold and an enable flag. Both channels
+    are delayed by one block even in bypass. reset (phase) clears the
+    history and positions the detector within its analysis block.
+
+  StereoWidth (maximum_delay, group_count, block_frames)
+    set_group (index, first, second, pair, weight) configures a zero-based
+    group of one or two delayed mid samples. Delays are in frames. Use zero
+    for second if pair is false. Invalid settings return false. Contributions
+    from earlier blocks are summed before those from the current block,
+    in group order for each pass. run takes two more values, added side
+    width and generated side gain. Zero for both gives unity. reset (phase)
+    clears the history and positions the processor within the block.

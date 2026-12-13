@@ -58,7 +58,7 @@ LuaProc::LuaProc (AudioEngine& engine,
 	, _lua_dsp (0)
 	, _lua_latency (0)
 	, _script (script)
-	, _lua_does_channelmapping (false)
+	, _callback (Callback::Tables)
 	, _lua_has_inline_display (false)
 	, _requires_fixed_sized_buffers (false)
 	, _connect_all_audio_outputs (false)
@@ -95,8 +95,11 @@ LuaProc::LuaProc (const LuaProc &other)
 	, _lua_latency (0)
 	, _script (other.script ())
 	, _origin (other._origin)
-	, _lua_does_channelmapping (false)
+	, _callback (Callback::Tables)
 	, _lua_has_inline_display (false)
+	, _requires_fixed_sized_buffers (false)
+	, _connect_all_audio_outputs (false)
+	, _set_time_info (false)
 	, _designated_bypass_port (UINT32_MAX)
 	, _signal_latency (0)
 	, _control_data (0)
@@ -281,11 +284,15 @@ LuaProc::load_script ()
 	}
 
 	if (lua_dsp_run.type () == LUA_TFUNCTION) {
-		_lua_dsp = new luabridge::LuaRef (lua_dsp_run);
+		/* An optional stereo entry point gets positions and individual
+		 * buffers directly. Keep dsp_run for older hosts and other layouts. */
+		luabridge::LuaRef stereo = luabridge::getGlobal (L, "dsp_run_stereo");
+		_callback = stereo.isFunction () ? Callback::Stereo : Callback::Tables;
+		_lua_dsp = new luabridge::LuaRef (_callback == Callback::Stereo ? stereo : lua_dsp_run);
 	}
 	else if (lua_dsp_map.type () == LUA_TFUNCTION) {
 		_lua_dsp = new luabridge::LuaRef (lua_dsp_map);
-		_lua_does_channelmapping = true;
+		_callback = Callback::Map;
 	}
 	else {
 		assert (0);
@@ -806,7 +813,11 @@ LuaProc::connect_and_run (BufferSet& bufs,
 	try {
 		lua_State* L = lua.getState ();
 
-		if (_set_time_info) {
+		const bool stereo = _callback == Callback::Stereo
+		                    && _configured_in.n_audio () == 2 && _configured_out.n_audio () == 2
+		                    && !_has_midi_input && !_has_midi_output
+		                    && _configured_in.n_midi () == 0 && _configured_out.n_midi () == 0;
+		if (_set_time_info && !stereo) {
 			using namespace Temporal;
 			TempoMap::SharedPtr tmap (TempoMap::use ());
 			const TempoMetric&  metric (tmap->metric_at (timepos_t (start)));
@@ -843,7 +854,25 @@ LuaProc::connect_and_run (BufferSet& bufs,
 			lua_setglobal (L, "time");
 		}
 
-		if (_lua_does_channelmapping) {
+		if (stereo) {
+			/* Match the table interface on unconnected and offset ports.
+			 * Positions are passed directly, so no time table is needed. */
+			auto port = [&] (ChanMapping const& map, uint32_t index, bool input) -> Sample* {
+				bool valid;
+				const uint32_t b = map.get (DataType::AUDIO, index, &valid);
+				if (valid) {
+					return bufs.get_audio (b).data (offset);
+				}
+				const ChanCount mono (DataType::AUDIO, 1);
+				BufferSet& fallback = input ? _session.get_silent_buffers (mono) : _session.get_scratch_buffers (mono);
+				return fallback.get_audio (0).data (0);
+			};
+			Sample* il = port (in, 0, true);
+			Sample* ir = port (in, 1, true);
+			Sample* ol = port (out, 0, false);
+			Sample* oright = port (out, 1, false);
+			(*_lua_dsp) (il, ir, ol, oright, nframes, start, end);
+		} else if (_callback == Callback::Map) {
 			// run the DSP function
 			(*_lua_dsp)(&bufs, &in, &out, nframes, offset);
 		} else {
@@ -917,7 +946,11 @@ LuaProc::connect_and_run (BufferSet& bufs,
 			}
 
 			// run the DSP function
-			(*_lua_dsp)(in_map, out_map, nframes);
+			if (_callback == Callback::Stereo) {
+				luabridge::getGlobal (L, "dsp_run") (in_map, out_map, nframes);
+			} else {
+				(*_lua_dsp)(in_map, out_map, nframes);
+			}
 
 			// copy back midi events
 			if (_has_midi_output && lua_midi_sink_tbl.isTable ()) {
