@@ -292,6 +292,7 @@ CLASSKEYS(ARDOUR::CoreSelection);
 CLASSKEYS(ARDOUR::DSP::StateVariable);
 CLASSKEYS(ARDOUR::DSP::DspShm);
 CLASSKEYS(ARDOUR::DSP::WindowedSum);
+CLASSKEYS(ARDOUR::DSP::ButterworthBands);
 CLASSKEYS(ARDOUR::DataType);
 CLASSKEYS(ARDOUR::FluidSynth);
 CLASSKEYS(ARDOUR::InternalSend);
@@ -3568,6 +3569,12 @@ LuaBindings::common (lua_State* L)
 		.addFunction ("set_cutoff", &DSP::StateVariable::set_cutoff)
 		.addFunction ("reset", &DSP::StateVariable::reset)
 		.addFunction ("run", &DSP::StateVariable::run)
+		.endClass ()
+
+		.beginClass <DSP::ButterworthBands> ("ButterworthBands")
+		.addConstructor<void (*) (size_t, double, uint32_t)> ()
+		.addFunction ("load", &DSP::ButterworthBands::load)
+		.addFunction ("next", &DSP::ButterworthBands::next)
 		.endClass ()
 
 		.beginClass <DSP::WindowedSum> ("WindowedSum")

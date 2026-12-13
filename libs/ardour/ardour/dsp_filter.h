@@ -154,6 +154,35 @@ namespace ARDOUR { namespace DSP {
 			size_t _size;
 	};
 
+	/** Offline zero-phase Butterworth band splitter for a source excerpt.
+	 * Load one channel, then request increasing upper cutoffs through
+	 * Nyquist. Each call writes the difference from the previous lowpass.
+	 * Keep all intermediate sections and the subtraction in double.
+	 * Construct and use during source preparation, outside process().
+	 */
+	class ButterworthBands {
+	public:
+		ButterworthBands (size_t frames, double rate, uint32_t order)
+			: _source (frames, 0.)
+			, _previous (frames, 0.)
+			, _work (frames, 0.)
+			, _rate (rate)
+			, _order (order)
+		{}
+
+		bool load (DspShm& source, size_t offset);
+		bool next (DspShm& output, double upper);
+
+	private:
+		void lowpass (double upper);
+		std::vector<double> _source;
+		std::vector<double> _previous;
+		std::vector<double> _work;
+		double              _rate;
+		uint32_t            _order;
+		double              _lower = -1.;
+	};
+
 	/** Overlap-add into a fixed-size double buffer. The window and
 	 * accumulation buffers are allocated at construction. All offsets
 	 * are zero based. No per-span array views are allocated in Lua.

@@ -330,6 +330,75 @@ LinkedDynamics::run (float* left, float* right, float* out_left, float* out_righ
 }
 
 bool
+ButterworthBands::load (DspShm& source, size_t offset)
+{
+	_lower = -1.;
+	if (!isfinite_local (_rate) || _rate <= 0. || _order < 2 || _order > 256 || (_order & 1)
+	    || _source.empty () || offset > source.size () || _source.size () > source.size () - offset) {
+		return false;
+	}
+	const float* in = source.to_float (offset);
+	if (!in) {
+		return false;
+	}
+	std::copy (in, in + _source.size (), _source.begin ());
+	std::fill (_previous.begin (), _previous.end (), 0.);
+	_lower = 0.;
+	return true;
+}
+
+void
+ButterworthBands::lowpass (double upper)
+{
+	const double omega = M_PI * upper / _rate;
+	const double sn    = sin (omega);
+	const double sine  = sin (2. * omega);
+	const double c2    = cos (2. * omega);
+	for (uint32_t step = 0; step < _order / 2; ++step) {
+		/* Interleave opposite ends of the Q range to bound intermediate
+		 * gain, especially within a few hundred Hz of Nyquist. */
+		const uint32_t i = step & 1 ? (step + 1) / 2 : (_order - step) / 2;
+		const double a   = sine * cos ((2. * i - 1.) * M_PI / (2. * _order));
+		const double b0  = sn * sn / (1. + a);
+		const double a1  = -2. * c2 / (1. + a);
+		const double a2  = (1. - a) / (1. + a);
+		double       s1  = 0.;
+		double       s2  = 0.;
+		for (double& x : _work) {
+			const double y = fma (b0, x, s1);
+			s1             = fma (2. * b0, x, fma (-a1, y, s2));
+			s2             = fma (b0, x, -a2 * y);
+			x              = y;
+		}
+	}
+}
+
+bool
+ButterworthBands::next (DspShm& output, double upper)
+{
+	if (_lower < 0. || !(upper > _lower && upper <= .5 * _rate) || output.size () != _source.size ()) {
+		return false;
+	}
+	float* out = output.to_float (0);
+	if (!out) {
+		return false;
+	}
+	std::copy (_source.begin (), _source.end (), _work.begin ());
+	if (upper < .5 * _rate) {
+		lowpass (upper);
+		std::reverse (_work.begin (), _work.end ());
+		lowpass (upper);
+		std::reverse (_work.begin (), _work.end ());
+	}
+	for (size_t i = 0; i < _work.size (); ++i) {
+		out[i] = static_cast<float> (_work[i] - _previous[i]);
+	}
+	_previous.swap (_work);
+	_lower = upper;
+	return true;
+}
+
+bool
 WindowedSum::set_weight (size_t index, double value)
 {
 	if (index >= _window.size () || !isfinite_local (value)) {
