@@ -360,7 +360,12 @@ Session::calc_preroll_subcycle (samplecnt_t ns) const
 {
 	std::shared_ptr<RouteList const> r = routes.reader ();
 	for (auto const& i : *r) {
-		if (!i->active ()) {
+		/* Match Route::latency_preroll(). Only disk readers transition
+		 * from no-roll to roll at their playback latency. Buses already
+		 * process the whole interval. Splitting at a bus offset would
+		 * also split every upstream plug-in's first processing blocks.
+		 */
+		if (!i->active () || !i->_disk_reader) {
 			continue;
 		}
 		samplecnt_t route_offset = i->playback_latency ();
