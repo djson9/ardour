@@ -60,6 +60,22 @@ private:
 	std::unique_ptr<State> _state;
 };
 
+/** Linked resonance suppression with short and long power envelopes in
+ * each frequency band. Uses the same 2048-frame delay as ResonanceReduction.
+ */
+class LIBARDOUR_API AdaptiveResonanceReduction {
+public:
+	AdaptiveResonanceReduction ();
+	~AdaptiveResonanceReduction ();
+	bool load (DspShm&);
+	void reset ();
+	void process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix);
+
+private:
+	struct State;
+	std::unique_ptr<State> _state;
+};
+
 }} // namespace ARDOUR::DSP
 
 #endif

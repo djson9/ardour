@@ -3564,6 +3564,13 @@ LuaBindings::common (lua_State* L)
 		.addFunction ("process", &DSP::ResonanceReduction::process)
 		.endClass ()
 
+		.beginClass <DSP::AdaptiveResonanceReduction> ("AdaptiveResonanceReduction")
+		.addConstructor<void (*) ()> ()
+		.addFunction ("load", &DSP::AdaptiveResonanceReduction::load)
+		.addFunction ("reset", &DSP::AdaptiveResonanceReduction::reset)
+		.addFunction ("process", &DSP::AdaptiveResonanceReduction::process)
+		.endClass ()
+
 		.beginClass <DSP::ThreeBandCrossover> ("ThreeBandCrossover")
 		.addConstructor<void (*) ()> ()
 		.addFunction ("reset", &DSP::ThreeBandCrossover::reset)

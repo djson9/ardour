@@ -300,7 +300,7 @@ struct AdaptiveTransientGain::State {
 		}
 		double const ms[] = { 20., 160., 650., 3200. };
 		for (size_t i = 0; i < smoothed.size (); ++i) {
-			decay[i] = std::exp (-Hop / (48. * ms[i]));
+			decay[i] = std::exp (-double (Hop) / (48. * ms[i]));
 		}
 		reset ();
 	}
@@ -453,17 +453,49 @@ AdaptiveTransientGain::process (float* left, float* right, float* out_l, float* 
 	transient_process (*_state, left, right, out_l, out_r, count, amount);
 }
 
+namespace ARDOUR { namespace DSP {
+
+constexpr size_t ResonanceBands = 160;
+constexpr size_t ResonanceHop   = 256;
+
+// An empty base preserves the original detector's allocation and FFT
+// buffer layout. Changing the layout can change rounding on old sessions.
+template <bool Enabled>
+struct BandHistory {};
+
+template <>
+struct BandHistory<true> {
+	double history[2][ResonanceBands + 1];
+	double const smoothing[2] {
+		-std::expm1 (-double (ResonanceHop) / (48. * 27.)),
+		-std::expm1 (-double (ResonanceHop) / (48. * 220.))
+	};
+
+	// Smooth power before converting to log amplitude. The last entry in
+	// each envelope tracks the full spectrum, independent of the band map.
+	float history_level (size_t speed, size_t index, float power)
+	{
+		double& v = history[speed][index];
+		v += smoothing[speed] * (power - v);
+		if (v < 1.e-30) {
+			v = 0.;
+		}
+		return .5 * std::log (1.e-12 + v);
+	}
+};
+
 // A Hann analysis/synthesis pair with four overlaps. The input spectrum is
 // retained for three hops while the detector observes the next 16 ms.
 // The final hop reserves room for zero-jitter output through any block size.
-struct ResonanceReduction::State {
-	enum { Window = 1024, Hop = 256, Bins = Window / 2 + 1, Delay = 2048,
-	       Bands = 160, Future = 3, Width = 12 };
+template <size_t Width, bool Adaptive>
+struct ResonanceState : private BandHistory<Adaptive> {
+	enum { Window = 1024, Hop = ResonanceHop, Bins = Window / 2 + 1, Delay = 2048,
+	       Bands = ResonanceBands, Future = 3, Features = Adaptive ? 10 : 6 };
 	typedef TimeLayer<Width, Bands> Layer;
-	typedef Layer::Row Row;
+	typedef typename Layer::Row Row;
 	typedef Affine<Width, Width, 5> FrequencyLayer;
 
-	Affine<6, Width> start;
+	Affine<Features, Width> start;
 	Row offsets;
 	FrequencyLayer near, far;
 	Layer short_time, long_time;
@@ -486,7 +518,7 @@ struct ResonanceReduction::State {
 	uint64_t clock;
 	bool ready;
 
-	State () : clock (0), ready (false)
+	ResonanceState () : clock (0), ready (false)
 	{
 		short_time.init (1);
 		long_time.init (2);
@@ -502,7 +534,7 @@ struct ResonanceReduction::State {
 		reset ();
 	}
 
-	~State ()
+	~ResonanceState ()
 	{
 		PBD::Mutex::Lock lk (ARDOUR::fft_planner_lock);
 		if (forward) {
@@ -519,6 +551,9 @@ struct ResonanceReduction::State {
 		std::memset (input, 0, sizeof input);
 		std::memset (correction, 0, sizeof correction);
 		std::memset (spectra, 0, sizeof spectra);
+		if constexpr (Adaptive) {
+			std::memset (this->history, 0, sizeof this->history);
+		}
 		short_time.clear ();
 		long_time.clear ();
 	}
@@ -588,7 +623,7 @@ struct ResonanceReduction::State {
 	static void spectral_layer (FrequencyLayer const& filter, Row const& src, Row& dst, int spacing)
 	{
 		for (int i = 0; i < Bands; ++i) {
-			Layer::Point v = filter.bias;
+			typename Layer::Point v = filter.bias;
 			for (int j = 0; j < 5; ++j) {
 				int const k = i + (j - 2) * spacing;
 				if (k >= 0 && k < Bands) {
@@ -613,9 +648,21 @@ struct ResonanceReduction::State {
 			bands[p.left + 1] += energy[i] * p.fraction;
 			total += energy[i];
 		}
+		float const sum_power = total;
+		float power[Bands];
 		total = .5f * std::log (1e-12f + total);
 		for (size_t i = 0; i < Bands; ++i) {
+			if constexpr (Adaptive) {
+				power[i] = bands[i] * norm[i];
+			}
+			// Keep the multiply-add together for existing sessions.
 			bands[i] = .5f * std::log (1e-12f + bands[i] * norm[i]);
+		}
+		float global[2] {};
+		if constexpr (Adaptive) {
+			for (size_t j = 0; j < 2; ++j) {
+				global[j] = .5f * (total - this->history_level (j, Bands, sum_power));
+			}
 		}
 		double sums[Bands + 43] {};
 		for (int i = 0; i < Bands + 42; ++i) {
@@ -626,8 +673,17 @@ struct ResonanceReduction::State {
 			auto contrast = [&] (int radius) -> float {
 				return bands[i] - (sums[i + 22 + radius] - sums[i + 21 - radius]) / (2 * radius + 1);
 			};
-			auto v = start.map ({{ (bands[i] + 5.f) * .3f, (bands[i] - total + 3.f) * .3f,
-			                       contrast (2), contrast (7), contrast (21), (total + 2.f) * .5f }});
+			typename Affine<Features, Width>::Input features {{
+				(bands[i] + 5.f) * .3f, (bands[i] - total + 3.f) * .3f,
+				contrast (2), contrast (7), contrast (21), (total + 2.f) * .5f
+			}};
+			if constexpr (Adaptive) {
+				for (size_t j = 0; j < 2; ++j) {
+					features[6 + 2 * j] = .35f * (bands[i] - this->history_level (j, i, power[i]));
+					features[7 + 2 * j] = global[j];
+				}
+			}
+			auto v = start.map (features);
 			for (size_t j = 0; j < Width; ++j) {
 				current[i][j] = std::tanh (v[j] + offsets[i][j]);
 			}
@@ -697,6 +753,11 @@ struct ResonanceReduction::State {
 	}
 };
 
+}} // namespace ARDOUR::DSP
+
+struct ResonanceReduction::State : ResonanceState<12, false> {};
+struct AdaptiveResonanceReduction::State : ResonanceState<24, true> {};
+
 ResonanceReduction::ResonanceReduction () : _state (new State) {}
 ResonanceReduction::~ResonanceReduction () = default;
 
@@ -712,10 +773,10 @@ ResonanceReduction::reset ()
 	_state->reset ();
 }
 
-void
-ResonanceReduction::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix)
+template <class State>
+static void
+resonance_process (State& s, float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix)
 {
-	State& s = *_state;
 	depth = limited (depth, 2.f);
 	mix = limited (mix, 1.f);
 	for (uint32_t i = 0; i < count; ++i) {
@@ -731,4 +792,31 @@ ResonanceReduction::process (float* left, float* right, float* out_l, float* out
 			s.update (depth);
 		}
 	}
+}
+
+void
+ResonanceReduction::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix)
+{
+	resonance_process (*_state, left, right, out_l, out_r, count, depth, mix);
+}
+
+AdaptiveResonanceReduction::AdaptiveResonanceReduction () : _state (new State) {}
+AdaptiveResonanceReduction::~AdaptiveResonanceReduction () = default;
+
+bool
+AdaptiveResonanceReduction::load (DspShm& model)
+{
+	return _state->load (model);
+}
+
+void
+AdaptiveResonanceReduction::reset ()
+{
+	_state->reset ();
+}
+
+void
+AdaptiveResonanceReduction::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix)
+{
+	resonance_process (*_state, left, right, out_l, out_r, count, depth, mix);
 }
