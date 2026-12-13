@@ -26,6 +26,7 @@
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <set>
 
@@ -345,6 +346,8 @@ AudioRegion::AudioRegion (std::shared_ptr<const AudioRegion> other)
 	, _fade_out_suspended (0)
 	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
 	, _waveform_envelope_enabled (false)
+	, _signed_fades (other->_signed_fades)
+	, _zero_gain_release (other->_zero_gain_release)
 {
 	/* don't use init here, because we got fade in/out from the other region
 	*/
@@ -377,6 +380,8 @@ AudioRegion::AudioRegion (std::shared_ptr<const AudioRegion> other, timecnt_t co
 	, _fade_out_suspended (0)
 	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
 	, _waveform_envelope_enabled (false)
+	, _signed_fades (other->_signed_fades)
+	, _zero_gain_release (other->_zero_gain_release)
 {
 	/* don't use init here, because we got fade in/out from the other region
 	*/
@@ -406,6 +411,8 @@ AudioRegion::AudioRegion (std::shared_ptr<const AudioRegion> other, const Source
 	, _fade_out_suspended (0)
 	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
 	, _waveform_envelope_enabled (false)
+	, _signed_fades (other->_signed_fades)
+	, _zero_gain_release (other->_zero_gain_release)
 {
 	/* make-a-sort-of-copy-with-different-sources constructor (used by audio filter) */
 	_waveform_envelope.create_curve ();
@@ -561,14 +568,20 @@ AudioRegion::move_automation_to_new_start ()
 	}
 }
 
+samplecnt_t
+AudioRegion::silent_release () const
+{
+	return _signed_fades && !_fade_before_fx && _fade_out_active && _session.config.get_use_region_fades ()
+	       ? _zero_gain_release : 0;
+}
+
 timecnt_t
 AudioRegion::tail () const
 {
 	if (_fade_before_fx && has_region_fx ()) {
 		return timecnt_t ((samplecnt_t)_fx_tail);
-	} else {
-		return timecnt_t (0);
 	}
+	return timecnt_t (silent_release ());
 }
 
 /** @param buf Buffer to put peak data in.
@@ -643,6 +656,20 @@ AudioRegion::master_read_at (Sample* buf, samplepos_t position, samplecnt_t cnt,
 	return read_from_sources (_master_sources, _master_sources.front()->length ().samples(), buf, position, cnt, chan_n);
 }
 
+// A zero-gain clip cannot replace audio in a lower layer. Retain the
+// polarity of the source sample only when this layer feeds empty space.
+static inline void
+mix_silent_fade (Sample& destination, Sample source)
+{
+	uint32_t value;
+	std::memcpy (&value, &destination, sizeof (value));
+	if (!(value & 0x7fffffffu)) {
+		std::memcpy (&value, &source, sizeof (value));
+		value &= 0x80000000u;
+		std::memcpy (&destination, &value, sizeof (value));
+	}
+}
+
 /** @param buf Buffer to mix data into.
  *  @param mixdown_buffer Scratch buffer for audio data.
  *  @param gain_buffer Scratch buffer for gain data.
@@ -658,6 +685,26 @@ AudioRegion::read_at (Sample*     buf,
                       samplecnt_t cnt,
                       uint32_t    chan_n) const
 {
+	// A source editor can keep a short fade at zero after the visible
+	// cut. Split it off here so it cannot advance or retrigger region FX.
+	const samplecnt_t extra = silent_release ();
+	samplecnt_t release = 0;
+	if (extra) {
+		const samplecnt_t length = _length.val ().samples ();
+		const samplepos_t end = position ().samples () + length;
+		const samplecnt_t body = max<samplecnt_t> (0, min (cnt, end - pos));
+		release = max<samplecnt_t> (0, min (cnt - body, end + extra - pos - body));
+		if (release > 0 && !(transient () && _session.exporting ()) &&
+		    read_from_sources (_sources, length + extra, mixdown_buffer, pos + body, release, chan_n) == release) {
+			for (samplecnt_t i = 0; i < release; ++i) {
+				mix_silent_fade (buf[body + i], mixdown_buffer[i] * _scale_amplitude);
+			}
+		}
+		if (body == 0) {
+			return release;
+		}
+		cnt = body;
+	}
 	/* Removing the last effect clears the cache. Do that only after the
 	 * read, cache and effect locks are released, and retry the original
 	 * request without publishing a partially processed cache. Each retry
@@ -666,7 +713,7 @@ AudioRegion::read_at (Sample*     buf,
 		std::shared_ptr<RegionFxPlugin> failed;
 		const samplecnt_t n = read_at_internal (buf, mixdown_buffer, gain_buffer, pos, cnt, chan_n, failed);
 		if (!failed) {
-			return n;
+			return n == cnt ? n + release : n;
 		}
 		error << string_compose (_("Region effect '%1' failed on '%2'"), failed->name (), name ()) << endmsg;
 		if (!const_cast<AudioRegion*> (this)->remove_plugin (failed)) {
@@ -1087,7 +1134,11 @@ endread:
 		if (!_fade_before_fx || nofx) {
 			/* Mix our newly-read data in, with the fade */
 			for (samplecnt_t n = 0; n < fade_in_limit; ++n) {
-				buf[n] += mixdown_buffer[n] * gain_buffer[n];
+				if (_signed_fades && gain_buffer[n] == 0.f) {
+					mix_silent_fade (buf[n], mixdown_buffer[n]);
+				} else {
+					buf[n] += mixdown_buffer[n] * gain_buffer[n];
+				}
 			}
 		} else {
 			fade_in_limit = 0;
@@ -1132,7 +1183,11 @@ endread:
 		if (!_fade_before_fx || nofx) {
 			/* Mix our newly-read data with whatever was already there, with the fade out applied to our data.  */
 			for (samplecnt_t n = 0, m = fade_out_offset; n < fade_out_limit; ++n, ++m) {
-				buf[m] += mixdown_buffer[m] * gain_buffer[n];
+				if (_signed_fades && gain_buffer[n] == 0.f) {
+					mix_silent_fade (buf[m], mixdown_buffer[m]);
+				} else {
+					buf[m] += mixdown_buffer[m] * gain_buffer[n];
+				}
 			}
 		} else {
 			fade_out_limit = 0;
@@ -1241,6 +1296,10 @@ AudioRegion::get_basic_state () const
 	XMLNode& node (Region::state ());
 
 	node.set_property ("channels", (uint32_t)_sources.size());
+	if (_signed_fades) {
+		node.set_property ("signed-fades", true);
+		node.set_property ("zero-gain-release", static_cast<uint32_t> (_zero_gain_release));
+	}
 
 	return node;
 }
@@ -1319,6 +1378,12 @@ AudioRegion::_set_state (const XMLNode& node, int version, PropertyChange& what_
 	*/
 
 	Region::_set_state (node, version, what_changed, false);
+
+	_signed_fades = false;
+	node.get_property ("signed-fades", _signed_fades);
+	uint32_t release = 0;
+	node.get_property ("zero-gain-release", release);
+	_zero_gain_release = release <= 4096 ? release : 0;
 
 	float val;
 	if (node.get_property ("scale-gain", val)) {

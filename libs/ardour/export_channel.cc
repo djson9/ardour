@@ -137,12 +137,21 @@ PortExportChannel::read (Buffer const*& buf, samplecnt_t samples) const
 		(*di)->get_read_vector (&vec);
 		assert ((samplecnt_t) (vec.len[0] + vec.len[1]) >= samples);
 
+		/* A delay on a single port should preserve the same sample words as
+		 * the direct path. Adding +0 to the delayed samples erases -0. */
+		auto transfer = [this] (Sample* dst, Sample const* src, samplecnt_t n) {
+			if (ports.size () == 1) {
+				copy_vector (dst, src, n);
+			} else {
+				mix_buffers_no_gain (dst, src, n);
+			}
+		};
 		samplecnt_t to_write = std::min (samples, (samplecnt_t)vec.len[0]);
-		mix_buffers_no_gain (&_buffer[0], vec.buf[0], to_write);
+		transfer (&_buffer[0], vec.buf[0], to_write);
 
 		to_write = std::min (samples - to_write, (samplecnt_t)vec.len[1]);
 		if (to_write > 0) {
-			mix_buffers_no_gain (&_buffer[vec.len[0]], vec.buf[1], to_write);
+			transfer (&_buffer[vec.len[0]], vec.buf[1], to_write);
 		}
 		(*di)->increment_read_idx (samples);
 

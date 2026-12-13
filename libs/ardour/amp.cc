@@ -72,6 +72,26 @@ Amp::configure_io (ChanCount in, ChanCount out)
 	return Processor::configure_io (in, out);
 }
 
+/* The imported mixer clears subnormal insert outputs before applying its
+ * fader. A normal input that underflows in the gain multiply has a signed
+ * zero result. Keep both operations local to the requested fader. */
+static void
+flush_subnormal_samples (BufferSet& bufs, pframes_t nframes, bool preserve_sign)
+{
+	const uint32_t mask = preserve_sign ? 0x80000000u : 0;
+	for (BufferSet::audio_iterator i = bufs.audio_begin (); i != bufs.audio_end (); ++i) {
+		Sample* const samples = i->data ();
+		for (pframes_t j = 0; j < nframes; ++j) {
+			uint32_t bits;
+			std::memcpy (&bits, &samples[j], sizeof (bits));
+			if (!(bits & 0x7f800000u)) {
+				bits &= mask;
+				std::memcpy (&samples[j], &bits, sizeof (bits));
+			}
+		}
+	}
+}
+
 void
 Amp::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t /*end_sample*/, double /*speed*/, pframes_t nframes, bool)
 {
@@ -81,6 +101,9 @@ Amp::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t /*end_sample*/,
 		return;
 	}
 
+	if (_flush_subnormals) {
+		flush_subnormal_samples (bufs, nframes, false);
+	}
 	if (_apply_gain_automation) {
 
 		gain_t* gab = _gain_automation_buffer;
@@ -176,19 +199,8 @@ Amp::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t /*end_sample*/,
 		}
 	}
 
-	/* Preserve the project's floating-point mode at a mixer boundary
-	 * without changing the process thread or any plug-in's own mode. */
 	if (_flush_subnormals) {
-		for (BufferSet::audio_iterator i = bufs.audio_begin (); i != bufs.audio_end (); ++i) {
-			Sample* const samples = i->data ();
-			for (pframes_t j = 0; j < nframes; ++j) {
-				uint32_t bits;
-				std::memcpy (&bits, &samples[j], sizeof (bits));
-				if (!(bits & 0x7f800000u)) {
-					samples[j] = 0.f;
-				}
-			}
-		}
+		flush_subnormal_samples (bufs, nframes, true);
 	}
 }
 

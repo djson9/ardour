@@ -21,6 +21,7 @@
  */
 
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 
 #include "pbd/enumwriter.h"
@@ -319,6 +320,40 @@ Delivery::maybe_merge_midi_mute (BufferSet& bufs, bool always)
 	}
 }
 
+/* A stereo balance matrix sums both products, including the product with
+ * zero crossfeed. With nonnegative coefficients, a zero result is -0 if
+ * both input sign bits are set. This also applies at full mute, when all
+ * four coefficients are +0. The usual panner adds to a cleared buffer and
+ * loses the sign. Only touch zero results, independently of fast-math. */
+static void
+stereo_matrix_zeros (BufferSet const& input, BufferSet& output, pframes_t nframes)
+{
+	static_assert (sizeof (Sample) == sizeof (uint32_t), "Expected binary32 port samples");
+	auto const* l = input.get_audio (0).data ();
+	auto const* r = input.get_audio (1).data ();
+	auto* left  = output.get_audio (0).data ();
+	auto* right = output.get_audio (1).data ();
+	for (pframes_t i = 0; i < nframes; ++i) {
+		uint32_t a, b, u, v;
+		std::memcpy (&u, &left[i], sizeof (u));
+		std::memcpy (&v, &right[i], sizeof (v));
+		if ((u & 0x7fffffffu) && (v & 0x7fffffffu)) {
+			continue;
+		}
+		std::memcpy (&a, &l[i], sizeof (a));
+		std::memcpy (&b, &r[i], sizeof (b));
+		const uint32_t sign = (a & b) & 0x80000000u;
+		if (!(u & 0x7fffffffu)) {
+			std::memcpy (&left[i], &sign, sizeof (sign));
+		}
+		if (!(v & 0x7fffffffu)) {
+			std::memcpy (&right[i], &sign, sizeof (sign));
+		}
+	}
+	output.get_audio (0).set_written (true);
+	output.get_audio (1).set_written (true);
+}
+
 void
 Delivery::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sample, double speed, pframes_t nframes, bool result_required)
 {
@@ -381,6 +416,10 @@ Delivery::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sample
 
 		if (_render_buffers) { _render_buffers->silence (nframes, 0); }
 		else { _output->silence (nframes); }
+		if (_stereo_matrix_zeros && (_role & Main) && tgain == GAIN_COEFF_ZERO &&
+		    bufs.count ().n_audio () == 2 && output_buffers ().count ().n_audio () == 2) {
+			stereo_matrix_zeros (bufs, output_buffers (), nframes);
+		}
 		if (result_required) {
 			bufs.set_count (output_buffers().count ());
 			Amp::apply_simple_gain (bufs, nframes, GAIN_COEFF_ZERO);
@@ -466,6 +505,11 @@ Delivery::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sample
 		}
 	}
 
+	if (_stereo_matrix_zeros && (_role & Main) &&
+	    bufs.count ().n_audio () == 2 && output_buffers ().count ().n_audio () == 2) {
+		stereo_matrix_zeros (bufs, output_buffers (), nframes);
+	}
+
 	if (result_required) {
 		/* "bufs" are internal, meaning they should never reflect
 		   split-cycle offsets. So shift events back in time from where
@@ -516,6 +560,9 @@ Delivery::state () const
 	}
 
 	node.set_property("role", _role);
+	if (_stereo_matrix_zeros) {
+		node.set_property ("stereo-matrix-zeros", true);
+	}
 
 	if (_panshell) {
 		node.add_child_nocopy (_panshell->get_state ());
@@ -547,6 +594,8 @@ Delivery::set_state (const XMLNode& node, int version)
 	if (IOProcessor::set_state (node, version)) {
 		return -1;
 	}
+	_stereo_matrix_zeros = false;
+	node.get_property ("stereo-matrix-zeros", _stereo_matrix_zeros);
 
 	if (node.get_property ("role", _role)) {
 		// std::cerr << this << ' ' << _name << " set role to " << enum_2_string (_role) << std::endl;

@@ -293,6 +293,11 @@ class LIBARDOUR_API AudioRegion : public Region, public AudioReadable
 	mutable samplepos_t _fx_pos;
 	pframes_t           _fx_block_size;
 	mutable bool        _fx_latent_read;
+	// A zero-gain continuation reads only source polarity. The edit and
+	// the input range of the region effects retain their original length.
+	bool                _signed_fades = false;
+	uint16_t            _zero_gain_release = 0;
+	samplecnt_t         silent_release () const;
 
 	mutable PBD::Mutex _read_lock;
 	mutable PBD::Mutex _cache_lock;

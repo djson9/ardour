@@ -183,6 +183,7 @@ protected:
 private:
 	void copy_rendered_outputs (BufferSet&, DataType, pframes_t);
 	bool _no_outs_cuz_we_no_monitor;
+	bool _stereo_matrix_zeros = false;
 
 	std::shared_ptr<MuteMaster>        _mute_master;
 	std::shared_ptr<GainControl>       _gain_control;
