@@ -28,6 +28,22 @@ private:
 	std::unique_ptr<State> _state;
 };
 
+/** Level-normalized stereo transient expansion at 48 kHz. The 3072-frame
+ * delay includes look-ahead, analysis and gain interpolation.
+ */
+class LIBARDOUR_API AdaptiveTransientGain {
+public:
+	AdaptiveTransientGain ();
+	~AdaptiveTransientGain ();
+	bool load (DspShm&);
+	void reset ();
+	void process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount);
+
+private:
+	struct State;
+	std::unique_ptr<State> _state;
+};
+
 /** Minimum-phase resonance attenuation using a stereo-linked 160-band
  * detector. Fixed latency of 2048 frames, including look-ahead and overlap.
  */

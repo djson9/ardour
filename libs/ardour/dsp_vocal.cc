@@ -244,10 +244,10 @@ TransientGain::reset ()
 	_state->reset ();
 }
 
-void
-TransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
+template <class State>
+static void
+transient_process (State& s, float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
 {
-	State& s = *_state;
 	amount = limited (amount, 2.f);
 	for (uint32_t i = 0; i < count; ++i) {
 		size_t const j = s.clock % State::Delay;
@@ -262,6 +262,195 @@ TransientGain::process (float* left, float* right, float* out_l, float* out_r, u
 			s.measure ();
 		}
 	}
+}
+
+void
+TransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
+{
+	transient_process (*_state, left, right, out_l, out_r, count, amount);
+}
+
+// Measure relative peaks and spectral balance on the input. The model
+// operates at 750 Hz and has no transport or file-position input.
+struct AdaptiveTransientGain::State {
+	enum { Hop = 64, Delay = 3072, Width = 24, Hold = 300, Lookahead = 31 * Hop };
+	typedef TimeLayer<Width, 1> Layer;
+	typedef std::array<double, 12> Statistics;
+	typedef Affine<68, Width> Projection;
+
+	Projection start;
+	std::array<Layer, 5> layers;
+	Affine<Width, 1> end;
+	uint64_t clock;
+	float input[2][Delay];
+	float boost[Delay];
+	float last;
+	bool ready;
+
+	std::array<double, Hold> peaks;
+	std::array<Statistics, 4> smoothed;
+	double decay[4];
+	double low[2], previous[2], difference[2];
+
+	State () : ready (false)
+	{
+		static_assert (Lookahead + 3 * Hop < Delay, "Transient detector exceeds the available latency");
+		for (size_t i = 0; i < layers.size (); ++i) {
+			layers[i].init (1u << i);
+		}
+		double const ms[] = { 20., 160., 650., 3200. };
+		for (size_t i = 0; i < smoothed.size (); ++i) {
+			decay[i] = std::exp (-Hop / (48. * ms[i]));
+		}
+		reset ();
+	}
+
+	void reset ()
+	{
+		clock = 0;
+		last = 0;
+		std::memset (input, 0, sizeof input);
+		std::memset (boost, 0, sizeof boost);
+		for (auto& layer : layers) {
+			layer.clear ();
+		}
+		peaks.fill (0.);
+		smoothed.fill (Statistics {});
+		for (size_t ch = 0; ch < 2; ++ch) {
+			low[ch] = previous[ch] = difference[ch] = 0.;
+		}
+	}
+
+	bool load (DspShm& model)
+	{
+		if (!check_model (model, start.count + layers.size () * Layer::count + end.count)) {
+			return false;
+		}
+		float const* p = model.to_float (0);
+		start.load (p);
+		for (auto& layer : layers) {
+			layer.load (p);
+		}
+		end.load (p);
+		ready = true;
+		reset ();
+		return true;
+	}
+
+	static double fraction (double level, double threshold, double range)
+	{
+		double const a = std::max (0., std::min (1., (level - threshold) / range));
+		return a * a * (3. - 2. * a);
+	}
+
+	Statistics statistics (size_t pos, uint64_t frame)
+	{
+		// Normalize against a trailing 400 ms peak, with a floor so that
+		// low-level signals retain their absolute level.
+		double peak = 0.;
+		for (size_t i = 0; i < Hop; ++i) {
+			peak = std::max (peak, double (std::max (std::abs (input[0][pos + i]), std::abs (input[1][pos + i]))));
+		}
+		peaks[frame % Hold] = peak;
+		double const ceiling = std::max (.7, *std::max_element (peaks.begin (), peaks.end ()));
+		double const scale = 1. / ceiling;
+		Statistics result {};
+		for (size_t i = 0; i < Hop; ++i) {
+			double const l = input[0][pos + i];
+			double const r = input[1][pos + i];
+			double const mid = (l + r) * .5;
+			double const side = (l - r) * .5;
+			result[1] += 2. * mid * mid;
+			result[2] += 2. * side * side;
+			for (size_t ch = 0; ch < 2; ++ch) {
+				double const x = input[ch][pos + i];
+				double const dx = x - previous[ch];
+				double const ddx = dx - difference[ch];
+				previous[ch] = x;
+				difference[ch] = dx;
+				low[ch] += .032 * (x - low[ch]);
+				result[0] += x * x;
+				result[3] += low[ch] * low[ch];
+				result[4] += dx * dx;
+				result[5] += ddx * ddx;
+				result[7] += x * x * x * x;
+				double const level = std::abs (x) * scale;
+				result[8] += fraction (level, .5, .2);
+				result[9] += fraction (level, .7, .2);
+				result[10] += fraction (level, .9, .075);
+				result[11] += fraction (level, .977, .023);
+			}
+		}
+		for (size_t j = 0; j < result.size (); ++j) {
+			result[j] /= 2. * Hop;
+			if (j < 8) {
+				result[j] *= scale * scale;
+			}
+		}
+		result[6] = peak * peak * scale * scale;
+		result[7] *= scale * scale;
+		return result;
+	}
+
+	void measure ()
+	{
+		size_t const pos = (clock - Hop) % Delay;
+		uint64_t const frame = clock / Hop - 1;
+		Statistics const raw = statistics (pos, frame);
+		double const norm[] = { .07, .06, .015, .017, .01, .01, .5, .015 };
+		Projection::Input features;
+		for (size_t j = 0; j < 8; ++j) {
+			double const power = raw[j] / norm[j];
+			features[j] = std::sqrt (power);
+			features[12 + j] = .36 * std::log (power + .001);
+		}
+		for (size_t j = 8; j < 12; ++j) {
+			features[j] = 3. * std::sqrt (raw[j]);
+		}
+		for (size_t k = 0; k < smoothed.size (); ++k) {
+			Statistics& avg = smoothed[k];
+			for (size_t j = 0; j < avg.size (); ++j) {
+				avg[j] = decay[k] * avg[j] + (1. - decay[k]) * raw[j];
+				features[20 + 12 * k + j] = j < 8 ? .36 * std::log (avg[j] / norm[j] + .001) : 4. * std::sqrt (avg[j]);
+			}
+		}
+		Layer::Row state;
+		state[0] = start.map (features);
+		for (auto& v : state[0]) {
+			v = std::tanh (v);
+		}
+		for (auto& layer : layers) {
+			layer.push (state, frame);
+		}
+		float const logit = end.map (state[0])[0] * 2.f;
+		float const gain = limited (.1f * std::log1p (std::exp (std::min (logit, 15.f))), 1.5f);
+		size_t const first = (pos + Delay - Lookahead - Hop / 2) % Delay;
+		for (size_t i = 0; i < Hop; ++i) {
+			boost[(first + i) % Delay] = last + (gain - last) * ((i + .5f) / Hop);
+		}
+		last = gain;
+	}
+};
+
+AdaptiveTransientGain::AdaptiveTransientGain () : _state (new State) {}
+AdaptiveTransientGain::~AdaptiveTransientGain () = default;
+
+bool
+AdaptiveTransientGain::load (DspShm& model)
+{
+	return _state->load (model);
+}
+
+void
+AdaptiveTransientGain::reset ()
+{
+	_state->reset ();
+}
+
+void
+AdaptiveTransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
+{
+	transient_process (*_state, left, right, out_l, out_r, count, amount);
 }
 
 // A Hann analysis/synthesis pair with four overlaps. The input spectrum is
