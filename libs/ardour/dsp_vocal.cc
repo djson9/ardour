@@ -39,7 +39,9 @@ check_model (DspShm& data, size_t count)
 	return true;
 }
 
-template <size_t In, size_t Out, size_t Taps = 1>
+// Keep the causal detector's projections in separate instantiations so
+// sharing a second call site does not change rounding in older sessions.
+template <size_t In, size_t Out, size_t Taps = 1, bool Causal = false>
 struct Affine {
 	typedef std::array<float, In>  Input;
 	typedef std::array<float, Out> Output;
@@ -97,8 +99,16 @@ struct TimeLayer : Affine<Width, Width, 3> {
 
 	void clear () { std::fill (history.begin (), history.end (), Row {}); }
 
+	// Centered filters delay the residual path. A causal filter uses the
+	// current row and extends its first (silent) frame into the past.
+	template <bool Causal = false>
 	void push (Row& v, uint64_t frame)
 	{
+		if constexpr (Causal) {
+			if (!frame) {
+				std::fill (history.begin (), history.end (), v);
+			}
+		}
 		size_t const i = frame % history.size ();
 		Row const&   a = history[(i + 1) % history.size ()];
 		Row const&   b = history[(i + 1 + dilation) % history.size ()];
@@ -109,7 +119,7 @@ struct TimeLayer : Affine<Width, Width, 3> {
 			this->add (out, b[k], 1);
 			this->add (out, v[k], 2);
 			for (size_t j = 0; j < Width; ++j) {
-				v[k][j] = b[k][j] + std::tanh (out[j]);
+				v[k][j] = (Causal ? v[k][j] : b[k][j]) + std::tanh (out[j]);
 			}
 		}
 	}
@@ -688,15 +698,15 @@ constexpr size_t ResonanceHop   = 256;
 
 // An empty base preserves the original detector's allocation and FFT
 // buffer layout. Changing the layout can change rounding on old sessions.
-template <bool Enabled>
+template <bool Enabled, size_t Hop>
 struct BandHistory {};
 
-template <>
-struct BandHistory<true> {
+template <size_t Hop>
+struct BandHistory<true, Hop> {
 	double history[2][ResonanceBands + 1];
 	double const smoothing[2] {
-		-std::expm1 (-double (ResonanceHop) / (48. * 27.)),
-		-std::expm1 (-double (ResonanceHop) / (48. * 220.))
+		-std::expm1 (-double (Hop) / (48. * 27.)),
+		-std::expm1 (-double (Hop) / (48. * 220.))
 	};
 
 	// Smooth power before converting to log amplitude. The last entry in
@@ -712,22 +722,23 @@ struct BandHistory<true> {
 	}
 };
 
-// A Hann analysis/synthesis pair with four overlaps. The input spectrum is
-// retained for three hops while the detector observes the next 16 ms.
-// The final hop reserves room for zero-jitter output through any block size.
-template <size_t Width, bool Adaptive>
-struct ResonanceState : private BandHistory<Adaptive> {
-	enum { Window = 1024, Hop = ResonanceHop, Bins = Window / 2 + 1, Delay = 2048,
-	       Bands = ResonanceBands, Future = 3, Features = Adaptive ? 10 : 6 };
+// The original detector holds three spectra for 16 ms of lookahead and
+// uses a Hann analysis/synthesis pair. The causal version instead applies
+// a filter to the full 2048-frame input window, with room for its tail.
+template <size_t Width, bool Adaptive, bool Causal = false>
+struct ResonanceState : private BandHistory<Adaptive, Causal ? 512 : ResonanceHop> {
+	enum { Hop = Causal ? 512 : ResonanceHop, Window = 4 * Hop, Transform = Causal ? 2 * Window : Window,
+	       Bins = Transform / 2 + 1, Delay = 2048, OutputSize = Causal ? Transform : Delay,
+	       Bands = ResonanceBands, Future = Causal ? 0 : 3, Features = Adaptive ? 10 : 6 };
 	typedef TimeLayer<Width, Bands> Layer;
 	typedef typename Layer::Row Row;
 	typedef Affine<Width, Width, 5> FrequencyLayer;
 
-	Affine<Features, Width> start;
+	Affine<Features, Width, 1, Causal> start;
 	Row offsets;
 	FrequencyLayer near, far;
 	Layer short_time, long_time;
-	Affine<Width, 1> end;
+	Affine<Width, 1, 1, Causal> end;
 
 	struct Position {
 		size_t left;
@@ -738,9 +749,9 @@ struct ResonanceState : private BandHistory<Adaptive> {
 	float norm[Bands];
 	float window[Window];
 	float input[2][Delay];
-	float correction[2][Delay];
+	float correction[2][OutputSize];
 	fftwf_complex spectra[Future + 1][2][Bins];
-	float block[Window];
+	float block[Transform];
 	fftwf_complex spectrum[Bins];
 	fftwf_plan forward, inverse;
 	uint64_t clock;
@@ -756,8 +767,8 @@ struct ResonanceState : private BandHistory<Adaptive> {
 		}
 		{
 			PBD::Mutex::Lock lk (ARDOUR::fft_planner_lock);
-			forward = fftwf_plan_dft_r2c_1d (Window, block, spectrum, FFTW_ESTIMATE);
-			inverse = fftwf_plan_dft_c2r_1d (Window, spectrum, block, FFTW_ESTIMATE);
+			forward = fftwf_plan_dft_r2c_1d (Transform, block, spectrum, FFTW_ESTIMATE);
+			inverse = fftwf_plan_dft_c2r_1d (Transform, spectrum, block, FFTW_ESTIMATE);
 		}
 		reset ();
 	}
@@ -784,14 +795,24 @@ struct ResonanceState : private BandHistory<Adaptive> {
 		}
 		short_time.clear ();
 		long_time.clear ();
+		if constexpr (Causal) {
+			if (ready) {
+				float silence[Bins] {};
+				float unused[Bands];
+				detect (silence, unused, 0);
+			}
+		}
 	}
 
 	void init_bands ()
 	{
+		// Express the same physical band centres on the padded FFT grid.
+		constexpr size_t grid = 512;
+		constexpr size_t scale = (Bins - 1) / grid;
 		double centers[Bands];
 		for (size_t i = 0; i < Bands; ++i) {
 			double const t = double (i) / (Bands - 1);
-			centers[i] = i + (Bins - Bands) * std::expm1 (t * 3.6) / std::expm1 (3.6);
+			centers[i] = scale * (i + (grid + 1 - Bands) * std::expm1 (t * 3.6) / std::expm1 (3.6));
 			norm[i] = 0.f;
 		}
 		size_t index = 0;
@@ -838,6 +859,9 @@ struct ResonanceState : private BandHistory<Adaptive> {
 			for (size_t i = 0; i < Window; ++i) {
 				block[i] = window[i] * input[ch][(start_index + i) % Delay];
 			}
+			if constexpr (Causal) {
+				std::fill (block + Window, block + Transform, 0.f);
+			}
 			fftwf_execute (forward);
 			std::memcpy (spectra[index][ch], spectrum, sizeof spectrum);
 			for (size_t i = 0; i < Bins; ++i) {
@@ -875,6 +899,9 @@ struct ResonanceState : private BandHistory<Adaptive> {
 			bands[p.left] += energy[i] * (1.f - p.fraction);
 			bands[p.left + 1] += energy[i] * p.fraction;
 			total += energy[i];
+		}
+		if constexpr (Causal) {
+			total *= float (Window) / Transform;
 		}
 		float const sum_power = total;
 		float power[Bands];
@@ -918,8 +945,8 @@ struct ResonanceState : private BandHistory<Adaptive> {
 		}
 		spectral_layer (near, current, other, 1);
 		spectral_layer (far, other, current, 2);
-		short_time.push (current, frame);
-		long_time.push (current, frame);
+		short_time.template push<Causal> (current, frame);
+		long_time.template push<Causal> (current, frame);
 		for (size_t i = 0; i < Bands; ++i) {
 			float const a = end.map (current[i])[0] - 1.65f;
 			attenuation[i] = -limited (std::log1p (std::exp (std::min (a, 3.f))), 2.5f);
@@ -934,13 +961,13 @@ struct ResonanceState : private BandHistory<Adaptive> {
 			Position const& p = positions[i];
 			float const a = attenuation[p.left];
 			float const b = attenuation[p.left + 1];
-			spectrum[i][0] = (a + p.fraction * (b - a)) * (depth / Window);
+			spectrum[i][0] = (a + p.fraction * (b - a)) * (depth / Transform);
 			spectrum[i][1] = 0.f;
 		}
 		fftwf_execute (inverse);
-		for (size_t i = 1; i < Window / 2; ++i) {
+		for (size_t i = 1; i < Transform / 2; ++i) {
 			block[i] *= 2.f;
-			block[Window - i] = 0.f;
+			block[Transform - i] = 0.f;
 		}
 		fftwf_execute (forward);
 		for (size_t i = 0; i < Bins; ++i) {
@@ -957,7 +984,7 @@ struct ResonanceState : private BandHistory<Adaptive> {
 		float energy[Bins] {};
 		float attenuation[Bands];
 		analyze (frame % (Future + 1), energy);
-		detect (energy, attenuation, frame);
+		detect (energy, attenuation, Causal ? frame + 1 : frame);
 		if (frame < Future || depth == 0.f) {
 			return;
 		}
@@ -974,8 +1001,16 @@ struct ResonanceState : private BandHistory<Adaptive> {
 				spectrum[i][1] = b * difference[i][0] + a * difference[i][1];
 			}
 			fftwf_execute (inverse);
-			for (size_t i = 0; i < Window; ++i) {
-				correction[ch][(first + i) % Delay] += block[i] * window[i] * (2.f / (3.f * Window));
+			if constexpr (Causal) {
+				// Four overlapping periodic Hann windows sum to two.
+				// The filter rings past the input window. Do not taper it.
+				for (size_t i = 0; i < Transform; ++i) {
+					correction[ch][(clock + i) % OutputSize] += block[i] * (.5f / Transform);
+				}
+			} else {
+				for (size_t i = 0; i < Window; ++i) {
+					correction[ch][(first + i) % Delay] += block[i] * window[i] * (2.f / (3.f * Window));
+				}
 			}
 		}
 	}
@@ -985,6 +1020,7 @@ struct ResonanceState : private BandHistory<Adaptive> {
 
 struct ResonanceReduction::State : ResonanceState<12, false> {};
 struct AdaptiveResonanceReduction::State : ResonanceState<24, true> {};
+struct WindowedResonanceReduction::State : ResonanceState<24, true, true> {};
 
 ResonanceReduction::ResonanceReduction () : _state (new State) {}
 ResonanceReduction::~ResonanceReduction () = default;
@@ -1013,9 +1049,10 @@ resonance_process (State& s, float* left, float* right, float* out_l, float* out
 		float const  r = s.input[1][j];
 		s.input[0][j] = left[i];
 		s.input[1][j] = right[i];
-		out_l[i] = l + mix * s.correction[0][j];
-		out_r[i] = r + mix * s.correction[1][j];
-		s.correction[0][j] = s.correction[1][j] = 0.f;
+		size_t const k = s.clock % State::OutputSize;
+		out_l[i] = l + mix * s.correction[0][k];
+		out_r[i] = r + mix * s.correction[1][k];
+		s.correction[0][k] = s.correction[1][k] = 0.f;
 		if (++s.clock % State::Hop == 0 && s.ready) {
 			s.update (depth);
 		}
@@ -1045,6 +1082,27 @@ AdaptiveResonanceReduction::reset ()
 
 void
 AdaptiveResonanceReduction::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix)
+{
+	resonance_process (*_state, left, right, out_l, out_r, count, depth, mix);
+}
+
+WindowedResonanceReduction::WindowedResonanceReduction () : _state (new State) {}
+WindowedResonanceReduction::~WindowedResonanceReduction () = default;
+
+bool
+WindowedResonanceReduction::load (DspShm& model)
+{
+	return _state->load (model);
+}
+
+void
+WindowedResonanceReduction::reset ()
+{
+	_state->reset ();
+}
+
+void
+WindowedResonanceReduction::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix)
 {
 	resonance_process (*_state, left, right, out_l, out_r, count, depth, mix);
 }

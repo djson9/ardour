@@ -108,6 +108,22 @@ private:
 	std::unique_ptr<State> _state;
 };
 
+/** Apply a linked, minimum-phase filter to overlapping input windows.
+ * A causal detector updates every 512 frames. Fixed delay of 2048 frames.
+ */
+class LIBARDOUR_API WindowedResonanceReduction {
+public:
+	WindowedResonanceReduction ();
+	~WindowedResonanceReduction ();
+	bool load (DspShm&);
+	void reset ();
+	void process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix);
+
+private:
+	struct State;
+	std::unique_ptr<State> _state;
+};
+
 }} // namespace ARDOUR::DSP
 
 #endif
