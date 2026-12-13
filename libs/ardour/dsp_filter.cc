@@ -103,6 +103,39 @@ WindowedSum::add_midpoint (DspShm& source, size_t from, size_t weight, size_t to
 	return true;
 }
 
+bool
+WindowedSum::add_fractional (DspShm& source, double from, size_t weight, size_t to, size_t count, double midpoint_gain)
+{
+	if (!isfinite_local (from) || from < 0. || from > static_cast<double> (source.size ()) || !isfinite_local (midpoint_gain)) {
+		return false;
+	}
+	const size_t index = static_cast<size_t> (from);
+	const double phase = from - index;
+	if (phase == 0. || count == 0) {
+		return add (source, index, weight, to, count);
+	}
+	if (phase == .5) {
+		return add_midpoint (source, index, weight, to, count, midpoint_gain);
+	}
+	if (count >= source.size () - index || weight > _window.size () || count > _window.size () - weight
+	    || to > _sum.size () || count > _sum.size () - to) {
+		return false;
+	}
+	const float* src = source.to_float (index);
+	if (!src) {
+		return false;
+	}
+	/* Split each interval at the midpoint.  The two input weights
+	 * stay constant for the entire windowed span, including seeks. */
+	const double mid   = std::min (phase, 1. - phase) * midpoint_gain;
+	const double left  = mid + std::max (0., 1. - 2. * phase);
+	const double right = mid + std::max (0., 2. * phase - 1.);
+	for (size_t i = 0; i < count; ++i) {
+		_sum[to + i] += (left * src[i] + right * src[i + 1]) * _window[weight + i];
+	}
+	return true;
+}
+
 void
 DspShm::reverse ()
 {
