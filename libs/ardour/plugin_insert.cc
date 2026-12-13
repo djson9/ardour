@@ -1130,6 +1130,7 @@ PluginInsert::connect_and_run (BufferSet& bufs, samplepos_t start, samplepos_t e
 			/* we still need to check for Touch and Latch */
 			if (clist && (static_cast<AutomationList const&> (*clist)).automation_playback ()) {
 				if (!_source_ramp_automation && _source_automation_port >= 0 && speed == 1.0 &&
+				    _plugins.front ()->get_info ()->type == ARDOUR::VST3 &&
 				    !_session.get_play_loop () && clist->parameter ().type () == PluginAutomation &&
 				    clist->parameter ().id () == static_cast<uint32_t> (_source_automation_port) &&
 				    deliver_source_automation (c, *clist, start, end, true)) {
@@ -1587,6 +1588,9 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 
 	canderef = 1;
 	if (check_active () && _flush.compare_exchange_strong (canderef,  0)) {
+		if (_source_automation_port >= 0 && _plugins.front ()->get_info ()->type == ARDOUR::MacVST) {
+			_delaybuffers.flush ();
+		}
 		for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
 			(*i)->flush ();
 		}
@@ -1672,6 +1676,89 @@ PluginInsert::single_source_control (uint32_t port) const
 		result = control.get ();
 	}
 	return result;
+}
+
+/* A source device switch belongs to the host. Send the processor silence
+ * while bypassed and crossfade its output with a delayed dry path. Both
+ * paths follow the same event in input time, even when the plug-in expects
+ * a fixed block size and the switch occurs inside a block. */
+bool
+PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, samplepos_t start, pframes_t nframes)
+{
+	const auto lane = control.list ();
+	const auto& list = *lane;
+	if (!nframes || _configured_in.n_audio () != 2 || _configured_out.n_audio () != 2 ||
+	    _configured_out.n_midi () || bufs.count ().n_audio () < 2 || _thru_map.n_total () ||
+	    !_in_map.p (0).is_identity () || !_out_map.p (0).is_identity () ||
+	    list.interpolation () != Evoral::ControlList::Discrete || plugin_latency () != effective_latency ()) {
+		return false;
+	}
+	PBD::RWLock::ReaderLock lock (list.lock (), PBD::RWLock::TryLock);
+	if (!lock.locked () || list.empty ()) {
+		return false;
+	}
+
+	BufferSet& dry = _session.get_mix_buffers (_configured_out);
+	if (&dry == &bufs) {
+		return false;
+	}
+	const samplecnt_t latency = plugin_latency ();
+	if (_delaybuffers.delay () != latency) {
+		_delaybuffers.set (ChanCount::max (bufs.count (), _configured_out), latency);
+	}
+	for (uint32_t ch = 0; ch < 2; ++ch) {
+		_delaybuffers.delay (DataType::AUDIO, ch, dry.get_audio (ch), bufs.get_audio (ch), nframes);
+	}
+
+	/* Rebuild the envelope from the lane, including a partial fade after
+	 * a seek. Repeated points do not restart a transition. A full-scale
+	 * value on a bypass port means the processor is off. */
+	const samplecnt_t fade = 48; // one millisecond at 48 kHz
+	auto process = [&] (bool output) {
+		auto event = list.begin ();
+		double target = (*event)->value < .5 ? 1. : 0.;
+		double initial = target;
+		samplepos_t change = 0;
+		auto level = [&] (samplepos_t when) {
+			if (initial == target || when - change >= fade) {
+				return target;
+			}
+			return initial + (target - initial) * static_cast<double> (when - change) / fade;
+		};
+		++event;
+		const samplepos_t first = start - (output ? latency : 0);
+		samplepos_t next = event == list.end () ? first + nframes : (*event)->when.samples ();
+		for (pframes_t i = 0; i < nframes; ++i) {
+			const samplepos_t t = first + i;
+			while (next <= t) {
+				const double value = (*event)->value < .5 ? 1. : 0.;
+				if (value != target) {
+					initial = level (next);
+					target = value;
+					change = next;
+				}
+				++event;
+				next = event == list.end () ? first + nframes : (*event)->when.samples ();
+			}
+			const double wet = level (t);
+			if (!output) {
+				if (target == 0. && wet == 0.) {
+					bufs.get_audio (0).data ()[i] = bufs.get_audio (1).data ()[i] = 0.f;
+				}
+			} else if (wet < 1.) {
+				for (uint32_t ch = 0; ch < 2; ++ch) {
+					Sample& value = bufs.get_audio (ch).data ()[i];
+					const Sample source = dry.get_audio (ch).data ()[i];
+					value = wet == 0. ? source : source * (1. - wet) + value * wet;
+				}
+			}
+		}
+	};
+	process (false);
+	control.set_value_unchecked (0.);
+	connect_and_run (bufs, start, start + nframes, 1., nframes, 0, false);
+	process (true);
+	return true;
 }
 
 /* A source gain jump at sample t is smoothed over 4 ms. The measured
@@ -1840,6 +1927,14 @@ PluginInsert::automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t 
 
 	/* map start back into loop-range, adjust end */
 	map_loop_range (start, end);
+
+	if (_source_automation_port >= 0 && _plugins.front ()->get_info ()->type == ARDOUR::MacVST &&
+	    _source_input_time && speed == 1.0 && _session.sample_rate () == 48000 && !_session.get_play_loop ()) {
+		AutomationControl* control = single_source_control (_source_automation_port);
+		if (control && run_source_bypass (*control, bufs, start, nframes)) {
+			return;
+		}
+	}
 
 	if (_source_ramp_automation && speed == 1.0 && _session.sample_rate () == 48000 && !_session.get_play_loop ()) {
 		if (AutomationControl* control = single_source_control (_source_automation_port)) {
@@ -3168,7 +3263,8 @@ PluginInsert::state () const
 		}
 	}
 	if (_source_automation_port >= 0) {
-		const char* port = _source_gain_automation ? "live-gain-automation-port" :
+		const char* port = _plugins.front ()->get_info ()->type == ARDOUR::MacVST ? "live-bypass-automation-port" :
+		                   _source_gain_automation ? "live-gain-automation-port" :
 		                   _source_ramp_automation ? "live-filter-automation-port" : "live-vst3-automation-port";
 		node.set_property (port, _source_automation_port);
 		if (_source_normalized_ramp) {
@@ -3249,10 +3345,12 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	_source_gain_automation = type == ARDOUR::Lua && node.get_property ("live-gain-automation-port", source_port);
 	const bool source_filter = type == ARDOUR::Lua && !_source_gain_automation && node.get_property ("live-filter-automation-port", source_port);
 	const bool source_vst = type == ARDOUR::VST3 && node.get_property ("live-vst3-automation-port", source_port);
+	const bool source_bypass = type == ARDOUR::MacVST && _source_input_time && !_source_kickstart_mix &&
+	                           node.get_property ("live-bypass-automation-port", source_port);
 	_source_normalized_ramp = source_vst && node.get_property ("live-normalized-ramp", flag) && flag;
 	_source_curve_subframes = _source_normalized_ramp && node.get_property ("live-curve-subframes", flag) && flag;
 	_source_ramp_automation = false;
-	if ((_source_gain_automation || source_filter || source_vst) && source_port >= 0 && source_port <= INT16_MAX) {
+	if ((_source_gain_automation || source_filter || source_vst || source_bypass) && source_port >= 0 && source_port <= INT16_MAX) {
 		_source_automation_port = source_port;
 		_source_ramp_automation = type == ARDOUR::Lua;
 	} else {

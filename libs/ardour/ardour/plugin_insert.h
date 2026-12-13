@@ -368,6 +368,7 @@ private:
 	ChanMapping _thru_map; // out-idx <=  in-idx
 
 	AutomationControl* single_source_control (uint32_t port) const;
+	bool run_source_bypass (AutomationControl&, BufferSet&, samplepos_t, pframes_t);
 	bool skip_source_preroll (BufferSet&, samplepos_t, samplepos_t, double, pframes_t);
 	bool run_source_gain (AutomationControl&, BufferSet&, samplepos_t, pframes_t);
 	bool run_source_filter (AutomationControl&, BufferSet&, samplepos_t, pframes_t);
