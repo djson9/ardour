@@ -78,6 +78,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _source_gain_automation (false)
 	, _source_normalized_ramp (false)
 	, _source_prime_mix (false)
+	, _source_curve_subframes (false)
 	, _source_automation_port (-1)
 	, _latency_changed (false)
 	, _source_preroll_limit (0)
@@ -960,30 +961,55 @@ PluginInsert::deliver_source_automation (AutomationControl& control, Evoral::Con
 		}
 	};
 
+	/* Sixteenth subdivisions of half-beat cubic segments in the marked
+	 * 48 kHz lane fall on a 1/32-frame grid. Recover only positions
+	 * within half a superclock tick of that grid. Preserve user edits
+	 * between these positions and adjacent one-tick steps. */
+	const bool subframes = _source_curve_subframes && send_queue && _session.sample_rate () == 48000;
+	auto source_frame = [&] (Temporal::superclock_t when) {
+		const double raw = when / ticks;
+		const double grid = std::round (raw * 32.) / 32.;
+		return std::abs (grid * ticks - when) <= .5 ? grid : raw;
+	};
+	auto normalized_line = [&] (double low, double high, double elapsed, double duration, bool halfway) {
+#ifdef __clang__
+#pragma float_control (precise, on)
+#endif
+		/* The measured source queue includes a fractional advance
+		 * on the outgoing slope of exact half-frame knots only. */
+		if (halfway) {
+			elapsed += .004995;
+		}
+		const double x = static_cast<float> ((low - descriptor.lower) / range);
+		const double y = static_cast<float> ((high - descriptor.lower) / range);
+		const float normalized = static_cast<float> (x + (y - x) * elapsed / duration);
+		return descriptor.lower + range * normalized;
+	};
 	for (auto right = std::next (left); right != list.end (); left = right++) {
-		const samplepos_t a = std::ceil ((*left)->when.superclocks () / ticks);
-		const samplepos_t b = std::ceil ((*right)->when.superclocks () / ticks);
+		const auto start_tick = (*left)->when.superclocks ();
+		const auto end_tick   = (*right)->when.superclocks ();
+		const samplepos_t a = std::ceil (start_tick / ticks);
+		const samplepos_t b = std::ceil (end_tick / ticks);
 		const double low = (*left)->value;
 		const double high = (*right)->value;
 		/* Source ramps begin at the first sample on or after the knot,
 		 * with slope and spacing determined by the unrounded span. */
-		const double span = ((*right)->when.superclocks () - (*left)->when.superclocks ()) / ticks;
+		const double span = (end_tick - start_tick) / ticks;
 		auto line = [&] (samplepos_t point) {
+			if (subframes) {
+				const double from = source_frame (start_tick);
+				const double duration = source_frame (end_tick) - from;
+				if (duration > 0) {
+					return normalized_line (low, high, point - a, duration, from == a - .5);
+				}
+			}
 			if (_source_normalized_ramp && send_queue) {
 #ifdef __clang__
 #pragma float_control (precise, on)
 #endif
-				/* Linear percentage controls can be stored as two different
-				 * physical values for the same binary32 normalized anchor.
-				 * Round those endpoints, interpolate at the source sample
-				 * positions in double, then round the delivered point once. */
-				const double x = static_cast<float> ((low - descriptor.lower) / range);
-				const double y = static_cast<float> ((high - descriptor.lower) / range);
-				const double elapsed = point - a;
-				const double duration = ((*right)->when.superclocks () - (*left)->when.superclocks ())
+				const double duration = (end_tick - start_tick)
 				                       * (double) _session.sample_rate () / Temporal::superclock_ticks_per_second ();
-				const float normalized = static_cast<float> (x + (y - x) * elapsed / duration);
-				return descriptor.lower + range * normalized;
+				return normalized_line (low, high, point - a, duration, false);
 			}
 			return low + (high - low) * (point - a) / span;
 		};
@@ -1021,7 +1047,19 @@ PluginInsert::deliver_source_automation (AutomationControl& control, Evoral::Con
 			send_point (line (point), point - start);
 		}
 		if (b < end) {
-			send_point (high, b - start);
+			double endpoint = high;
+			if (subframes && source_frame (end_tick) == b - .5) {
+				/* A knot sent from the preceding segment already carries
+				 * the small step on the new segment's slope. */
+				auto next = std::next (right);
+				if (next != list.end ()) {
+					const double duration = source_frame ((*next)->when.superclocks ()) - source_frame (end_tick);
+					if (duration > 0) {
+						endpoint = normalized_line (high, (*next)->value, 0, duration, true);
+					}
+				}
+			}
+			send_point (endpoint, b - start);
 		}
 	}
 
@@ -3126,6 +3164,9 @@ PluginInsert::state () const
 		node.set_property (port, _source_automation_port);
 		if (_source_normalized_ramp) {
 			node.set_property ("live-normalized-ramp", true);
+			if (_source_curve_subframes) {
+				node.set_property ("live-curve-subframes", true);
+			}
 		}
 	}
 
@@ -3199,6 +3240,7 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	const bool source_filter = type == ARDOUR::Lua && !_source_gain_automation && node.get_property ("live-filter-automation-port", source_port);
 	const bool source_vst = type == ARDOUR::VST3 && node.get_property ("live-vst3-automation-port", source_port);
 	_source_normalized_ramp = source_vst && node.get_property ("live-normalized-ramp", flag) && flag;
+	_source_curve_subframes = _source_normalized_ramp && node.get_property ("live-curve-subframes", flag) && flag;
 	_source_ramp_automation = false;
 	if ((_source_gain_automation || source_filter || source_vst) && source_port >= 0 && source_port <= INT16_MAX) {
 		_source_automation_port = source_port;
