@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <vector>
+
+#include "ardour/ardour.h"
+#include "ardour/dsp_filter.h"
+#include "ardour/dsp_vocal.h"
+
+using namespace ARDOUR::DSP;
+
+namespace {
+
+float
+limited (float value, float upper)
+{
+	return std::isfinite (value) ? std::min (upper, std::max (0.f, value)) : 0.f;
+}
+
+// The model data is owned by the caller only for the duration of load().
+// Reject incompatible or unbounded values before updating the running model.
+bool
+check_model (DspShm& data, size_t count)
+{
+	if (data.size () != count) {
+		return false;
+	}
+	float const* p = data.to_float (0);
+	for (size_t i = 0; i < count; ++i) {
+		if (!std::isfinite (p[i]) || std::abs (p[i]) > 32.f) {
+			return false;
+		}
+	}
+	return true;
+}
+
+template <size_t In, size_t Out, size_t Taps = 1>
+struct Affine {
+	typedef std::array<float, In>  Input;
+	typedef std::array<float, Out> Output;
+
+	Output weights[Taps][In];
+	Output bias;
+
+	static constexpr size_t count = (Taps * In + 1) * Out;
+
+	void load (float const*& p)
+	{
+		for (auto& tap : weights) {
+			for (auto& w : tap) {
+				std::copy_n (p, Out, w.begin ());
+				p += Out;
+			}
+		}
+		std::copy_n (p, Out, bias.begin ());
+		p += Out;
+	}
+
+	void add (Output& dst, Input const& src, size_t tap = 0) const
+	{
+		for (size_t i = 0; i < In; ++i) {
+			for (size_t j = 0; j < Out; ++j) {
+				dst[j] += src[i] * weights[tap][i][j];
+			}
+		}
+	}
+
+	Output map (Input const& src) const
+	{
+		Output result = bias;
+		add (result, src);
+		return result;
+	}
+};
+
+// One centered three-tap layer. Streaming the center tap as a delayed skip
+// keeps time alignment independent of the host's callback boundaries.
+template <size_t Width, size_t Bands>
+struct TimeLayer : Affine<Width, Width, 3> {
+	typedef std::array<float, Width> Point;
+	typedef std::array<Point, Bands> Row;
+	std::vector<Row> history;
+	size_t dilation;
+
+	void init (size_t d)
+	{
+		dilation = d;
+		history.resize (d * 2 + 1);
+	}
+
+	void clear () { std::fill (history.begin (), history.end (), Row {}); }
+
+	void push (Row& v, uint64_t frame)
+	{
+		size_t const i = frame % history.size ();
+		Row const&   a = history[(i + 1) % history.size ()];
+		Row const&   b = history[(i + 1 + dilation) % history.size ()];
+		history[i] = v;
+		for (size_t k = 0; k < Bands; ++k) {
+			Point out = this->bias;
+			this->add (out, a[k], 0);
+			this->add (out, b[k], 1);
+			this->add (out, v[k], 2);
+			for (size_t j = 0; j < Width; ++j) {
+				v[k][j] = b[k][j] + std::tanh (out[j]);
+			}
+		}
+	}
+};
+
+} // namespace
+
+// Eight-sample stereo statistics drive one common gain. No audio or gain
+// trajectory is stored in the parameters. Output gains are interpolated at
+// the centers of the measurement blocks.
+struct TransientGain::State {
+	enum { Hop = 8, Delay = 3072, Width = 16 };
+	typedef TimeLayer<Width, 1> Layer;
+
+	Affine<12, Width> start;
+	std::array<Layer, 9> layers;
+	Affine<Width, 1> end;
+	uint64_t clock;
+	float input[2][Delay];
+	float boost[Delay];
+	float last;
+	size_t lookahead;
+	bool ready;
+
+	State () : lookahead (0), ready (false)
+	{
+		size_t const distance[] = { 1, 2, 4, 8, 16, 32, 64, 96, 144 };
+		for (size_t i = 0; i < layers.size (); ++i) {
+			layers[i].init (distance[i]);
+			lookahead += Hop * distance[i];
+		}
+		assert (lookahead + 3 * Hop < Delay);
+		reset ();
+	}
+
+	void reset ()
+	{
+		clock = 0;
+		last  = 0;
+		std::memset (input, 0, sizeof input);
+		std::memset (boost, 0, sizeof boost);
+		for (auto& layer : layers) {
+			layer.clear ();
+		}
+	}
+
+	bool load (DspShm& model)
+	{
+		if (!check_model (model, start.count + layers.size () * Layer::count + end.count)) {
+			return false;
+		}
+		float const* p = model.to_float (0);
+		start.load (p);
+		for (auto& layer : layers) {
+			layer.load (p);
+		}
+		end.load (p);
+		ready = true;
+		reset ();
+		return true;
+	}
+
+	void measure ()
+	{
+		size_t const pos = (clock - Hop) % Delay;
+		std::array<float, 12> f {};
+		for (int i = 0; i < Hop; ++i) {
+			float const l = input[0][pos + i];
+			float const r = input[1][pos + i];
+			float const m = (l + r) * .5f;
+			f[0] = std::max (f[0], std::max (std::abs (l), std::abs (r)));
+			f[1] += l * l + r * r;
+			f[2] += std::min (std::abs (l), std::abs (r));
+			f[4] += m * m;
+			f[6] += std::abs (l);
+			f[7] += std::abs (r);
+			f[8] = std::max (f[8], std::abs (m));
+			f[9] += (l - r) * (l - r);
+			f[10] += l * l * l * l + r * r * r * r;
+			f[11] += (std::abs (l) > .63f) + (std::abs (r) > .63f);
+			for (int ch = 0; ch < 2; ++ch) {
+				float const* x = input[ch] + pos + i;
+				if (i > 0) {
+					float const d = x[0] - x[-1];
+					f[3] += d * d;
+					if (i > 1) {
+						float const d2 = d - (x[-1] - x[-2]);
+						f[5] += d2 * d2;
+					}
+				}
+			}
+		}
+		f[1] = std::sqrt (f[1] / (2 * Hop));
+		f[2] /= Hop;
+		f[3] = std::sqrt (f[3] / (2 * (Hop - 1)));
+		f[4] = std::sqrt (f[4] / Hop);
+		f[5] = std::sqrt (f[5] / (2 * (Hop - 2)));
+		f[6] /= Hop;
+		f[7] /= Hop;
+		f[9] = std::sqrt (f[9] / Hop);
+		f[10] /= 2 * Hop;
+		f[11] /= 2 * Hop;
+
+		Layer::Row state;
+		state[0] = start.map (f);
+		for (auto& v : state[0]) {
+			v = std::tanh (v);
+		}
+		for (auto& layer : layers) {
+			layer.push (state, clock / Hop - 1);
+		}
+
+		float const logit = end.map (state[0])[0] * 3.f;
+		float const gain = limited (std::log1p (std::exp (std::min (logit, 24.f))) / 30.f, .8f);
+		size_t const first = (pos + Delay - lookahead - Hop / 2) % Delay;
+		for (size_t i = 0; i < Hop; ++i) {
+			boost[(first + i) % Delay] = last + (gain - last) * ((i + .5f) / Hop);
+		}
+		last = gain;
+	}
+};
+
+TransientGain::TransientGain () : _state (new State) {}
+TransientGain::~TransientGain () = default;
+
+bool
+TransientGain::load (DspShm& model)
+{
+	return _state->load (model);
+}
+
+void
+TransientGain::reset ()
+{
+	_state->reset ();
+}
+
+void
+TransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
+{
+	State& s = *_state;
+	amount = limited (amount, 2.f);
+	for (uint32_t i = 0; i < count; ++i) {
+		size_t const j = s.clock % State::Delay;
+		float const  g = 1.f + amount * s.boost[j];
+		float const  l = s.input[0][j];
+		float const  r = s.input[1][j];
+		s.input[0][j] = left[i];
+		s.input[1][j] = right[i];
+		out_l[i] = l * g;
+		out_r[i] = r * g;
+		if (++s.clock % State::Hop == 0 && s.ready) {
+			s.measure ();
+		}
+	}
+}
+
+// A Hann analysis/synthesis pair with four overlaps. The input spectrum is
+// retained for three hops while the detector observes the next 16 ms.
+// The final hop reserves room for zero-jitter output through any block size.
+struct ResonanceReduction::State {
+	enum { Window = 1024, Hop = 256, Bins = Window / 2 + 1, Delay = 2048,
+	       Bands = 160, Future = 3, Width = 12 };
+	typedef TimeLayer<Width, Bands> Layer;
+	typedef Layer::Row Row;
+	typedef Affine<Width, Width, 5> FrequencyLayer;
+
+	Affine<6, Width> start;
+	Row offsets;
+	FrequencyLayer near, far;
+	Layer short_time, long_time;
+	Affine<Width, 1> end;
+
+	struct Position {
+		size_t left;
+		float fraction;
+	};
+
+	Position positions[Bins];
+	float norm[Bands];
+	float window[Window];
+	float input[2][Delay];
+	float correction[2][Delay];
+	fftwf_complex spectra[Future + 1][2][Bins];
+	float block[Window];
+	fftwf_complex spectrum[Bins];
+	fftwf_plan forward, inverse;
+	uint64_t clock;
+	bool ready;
+
+	State () : clock (0), ready (false)
+	{
+		short_time.init (1);
+		long_time.init (2);
+		init_bands ();
+		for (size_t i = 0; i < Window; ++i) {
+			window[i] = .5 - .5 * std::cos (2. * M_PI * i / Window);
+		}
+		{
+			PBD::Mutex::Lock lk (ARDOUR::fft_planner_lock);
+			forward = fftwf_plan_dft_r2c_1d (Window, block, spectrum, FFTW_ESTIMATE);
+			inverse = fftwf_plan_dft_c2r_1d (Window, spectrum, block, FFTW_ESTIMATE);
+		}
+		reset ();
+	}
+
+	~State ()
+	{
+		PBD::Mutex::Lock lk (ARDOUR::fft_planner_lock);
+		if (forward) {
+			fftwf_destroy_plan (forward);
+		}
+		if (inverse) {
+			fftwf_destroy_plan (inverse);
+		}
+	}
+
+	void reset ()
+	{
+		clock = 0;
+		std::memset (input, 0, sizeof input);
+		std::memset (correction, 0, sizeof correction);
+		std::memset (spectra, 0, sizeof spectra);
+		short_time.clear ();
+		long_time.clear ();
+	}
+
+	void init_bands ()
+	{
+		double centers[Bands];
+		for (size_t i = 0; i < Bands; ++i) {
+			double const t = double (i) / (Bands - 1);
+			centers[i] = i + (Bins - Bands) * std::expm1 (t * 3.6) / std::expm1 (3.6);
+			norm[i] = 0.f;
+		}
+		size_t index = 0;
+		for (size_t i = 0; i < Bins; ++i) {
+			while (index + 2 < Bands && centers[index+1] <= i) {
+				++index;
+			}
+			float const frac = (i - centers[index]) / (centers[index+1] - centers[index]);
+			positions[i] = {index, frac};
+			norm[index] += 1.f - frac;
+			norm[index + 1] += frac;
+		}
+		for (float& n : norm) {
+			n = 1.f / n;
+		}
+	}
+
+	bool load (DspShm& model)
+	{
+		size_t const count = start.count + Width * Bands + 2 * FrequencyLayer::count + 2 * Layer::count + end.count;
+		if (!forward || !inverse || !check_model (model, count)) {
+			return false;
+		}
+		float const* p = model.to_float (0);
+		start.load (p);
+		for (auto& offset : offsets) {
+			std::copy_n (p, Width, offset.begin ());
+			p += Width;
+		}
+		near.load (p);
+		far.load (p);
+		short_time.load (p);
+		long_time.load (p);
+		end.load (p);
+		ready = true;
+		reset ();
+		return true;
+	}
+
+	void analyze (size_t index, float* energy)
+	{
+		size_t const start_index = (clock + Delay - Window) % Delay;
+		for (int ch = 0; ch < 2; ++ch) {
+			for (size_t i = 0; i < Window; ++i) {
+				block[i] = window[i] * input[ch][(start_index + i) % Delay];
+			}
+			fftwf_execute (forward);
+			std::memcpy (spectra[index][ch], spectrum, sizeof spectrum);
+			for (size_t i = 0; i < Bins; ++i) {
+				float const a = spectrum[i][0];
+				float const b = spectrum[i][1];
+				energy[i] += (a * a + b * b) * (8.f / (Window * Window));
+			}
+		}
+	}
+
+	static void spectral_layer (FrequencyLayer const& filter, Row const& src, Row& dst, int spacing)
+	{
+		for (int i = 0; i < Bands; ++i) {
+			Layer::Point v = filter.bias;
+			for (int j = 0; j < 5; ++j) {
+				int const k = i + (j - 2) * spacing;
+				if (k >= 0 && k < Bands) {
+					filter.add (v, src[k], j);
+				}
+			}
+			for (size_t j = 0; j < Width; ++j) {
+				dst[i][j] = src[i][j] + std::tanh (v[j]);
+			}
+		}
+	}
+
+	// Local log-power contrasts at three scales retain narrow resonances
+	// without making the estimate depend only on the absolute input level.
+	void detect (float const* energy, float* attenuation, uint64_t frame)
+	{
+		float bands[Bands] {};
+		float total = 0.f;
+		for (size_t i = 0; i < Bins; ++i) {
+			Position const& p = positions[i];
+			bands[p.left] += energy[i] * (1.f - p.fraction);
+			bands[p.left + 1] += energy[i] * p.fraction;
+			total += energy[i];
+		}
+		total = .5f * std::log (1e-12f + total);
+		for (size_t i = 0; i < Bands; ++i) {
+			bands[i] = .5f * std::log (1e-12f + bands[i] * norm[i]);
+		}
+		double sums[Bands + 43] {};
+		for (int i = 0; i < Bands + 42; ++i) {
+			sums[i+1] = sums[i] + bands[std::min (int (Bands) - 1, std::max (0, i - 21))];
+		}
+		Row current, other;
+		for (int i = 0; i < Bands; ++i) {
+			auto contrast = [&] (int radius) -> float {
+				return bands[i] - (sums[i + 22 + radius] - sums[i + 21 - radius]) / (2 * radius + 1);
+			};
+			auto v = start.map ({{ (bands[i] + 5.f) * .3f, (bands[i] - total + 3.f) * .3f,
+			                       contrast (2), contrast (7), contrast (21), (total + 2.f) * .5f }});
+			for (size_t j = 0; j < Width; ++j) {
+				current[i][j] = std::tanh (v[j] + offsets[i][j]);
+			}
+		}
+		spectral_layer (near, current, other, 1);
+		spectral_layer (far, other, current, 2);
+		short_time.push (current, frame);
+		long_time.push (current, frame);
+		for (size_t i = 0; i < Bands; ++i) {
+			float const a = end.map (current[i])[0] - 1.65f;
+			attenuation[i] = -limited (std::log1p (std::exp (std::min (a, 3.f))), 2.5f);
+		}
+	}
+
+	// Real cepstrum lifter. Preserve DC and Nyquist, double positive
+	// quefrencies, and discard the negative half for minimum phase.
+	void minimum_phase (float const* attenuation, float depth)
+	{
+		for (size_t i = 0; i < Bins; ++i) {
+			Position const& p = positions[i];
+			float const a = attenuation[p.left];
+			float const b = attenuation[p.left + 1];
+			spectrum[i][0] = (a + p.fraction * (b - a)) * (depth / Window);
+			spectrum[i][1] = 0.f;
+		}
+		fftwf_execute (inverse);
+		for (size_t i = 1; i < Window / 2; ++i) {
+			block[i] *= 2.f;
+			block[Window - i] = 0.f;
+		}
+		fftwf_execute (forward);
+		for (size_t i = 0; i < Bins; ++i) {
+			float const amp = std::exp (spectrum[i][0]);
+			float const phi = spectrum[i][1];
+			spectrum[i][0] = amp * std::cos (phi) - 1.f;
+			spectrum[i][1] = amp * std::sin (phi);
+		}
+	}
+
+	void update (float depth)
+	{
+		uint64_t const frame = clock / Hop - 1;
+		float energy[Bins] {};
+		float attenuation[Bands];
+		analyze (frame % (Future + 1), energy);
+		detect (energy, attenuation, frame);
+		if (frame < Future || depth == 0.f) {
+			return;
+		}
+		minimum_phase (attenuation, depth);
+		fftwf_complex difference[Bins];
+		std::memcpy (difference, spectrum, sizeof difference);
+		size_t const index = (frame - Future) % (Future + 1);
+		size_t const first = (clock + Delay - Window - Hop * Future) % Delay;
+		for (size_t ch = 0; ch < 2; ++ch) {
+			for (size_t i = 0; i < Bins; ++i) {
+				float const a = spectra[index][ch][i][0];
+				float const b = spectra[index][ch][i][1];
+				spectrum[i][0] = a * difference[i][0] - b * difference[i][1];
+				spectrum[i][1] = b * difference[i][0] + a * difference[i][1];
+			}
+			fftwf_execute (inverse);
+			for (size_t i = 0; i < Window; ++i) {
+				correction[ch][(first + i) % Delay] += block[i] * window[i] * (2.f / (3.f * Window));
+			}
+		}
+	}
+};
+
+ResonanceReduction::ResonanceReduction () : _state (new State) {}
+ResonanceReduction::~ResonanceReduction () = default;
+
+bool
+ResonanceReduction::load (DspShm& model)
+{
+	return _state->load (model);
+}
+
+void
+ResonanceReduction::reset ()
+{
+	_state->reset ();
+}
+
+void
+ResonanceReduction::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix)
+{
+	State& s = *_state;
+	depth = limited (depth, 2.f);
+	mix = limited (mix, 1.f);
+	for (uint32_t i = 0; i < count; ++i) {
+		size_t const j = s.clock % State::Delay;
+		float const  l = s.input[0][j];
+		float const  r = s.input[1][j];
+		s.input[0][j] = left[i];
+		s.input[1][j] = right[i];
+		out_l[i] = l + mix * s.correction[0][j];
+		out_r[i] = r + mix * s.correction[1][j];
+		s.correction[0][j] = s.correction[1][j] = 0.f;
+		if (++s.clock % State::Hop == 0 && s.ready) {
+			s.update (depth);
+		}
+	}
+}

@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#ifndef ARDOUR_DSP_VOCAL_H
+#define ARDOUR_DSP_VOCAL_H
+
+#include <cstdint>
+#include <memory>
+
+#include "ardour/libardour_visibility.h"
+
+namespace ARDOUR { namespace DSP {
+
+class DspShm;
+
+/** Stereo-linked, look-ahead transient gain. The caller supplies the detector
+ * coefficients at configuration time. The audio stream is delayed 3072 frames.
+ */
+class LIBARDOUR_API TransientGain {
+public:
+	TransientGain ();
+	~TransientGain ();
+	bool load (DspShm&);
+	void reset ();
+	void process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount);
+
+private:
+	struct State;
+	std::unique_ptr<State> _state;
+};
+
+/** Minimum-phase resonance attenuation using a stereo-linked 160-band
+ * detector. Fixed latency of 2048 frames, including look-ahead and overlap.
+ */
+class LIBARDOUR_API ResonanceReduction {
+public:
+	ResonanceReduction ();
+	~ResonanceReduction ();
+	bool load (DspShm&);
+	void reset ();
+	void process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float depth, float mix);
+
+private:
+	struct State;
+	std::unique_ptr<State> _state;
+};
+
+}} // namespace ARDOUR::DSP
+
+#endif

@@ -66,6 +66,7 @@
 #include "ardour/disk_reader.h"
 #include "ardour/disk_writer.h"
 #include "ardour/dsp_filter.h"
+#include "ardour/dsp_vocal.h"
 #include "ardour/file_source.h"
 #include "ardour/filesystem_paths.h"
 #include "ardour/fluid_synth.h"
@@ -3541,6 +3542,20 @@ LuaBindings::common (lua_State* L)
 		.addConst ("MonoToStereo", DSP::Convolver::MonoToStereo)
 		.addConst ("Stereo", DSP::Convolver::Stereo)
 		.endNamespace ()
+
+		.beginClass <DSP::TransientGain> ("TransientGain")
+		.addConstructor<void (*) ()> ()
+		.addFunction ("load", &DSP::TransientGain::load)
+		.addFunction ("reset", &DSP::TransientGain::reset)
+		.addFunction ("process", &DSP::TransientGain::process)
+		.endClass ()
+
+		.beginClass <DSP::ResonanceReduction> ("ResonanceReduction")
+		.addConstructor<void (*) ()> ()
+		.addFunction ("load", &DSP::ResonanceReduction::load)
+		.addFunction ("reset", &DSP::ResonanceReduction::reset)
+		.addFunction ("process", &DSP::ResonanceReduction::process)
+		.endClass ()
 
 		.beginClass <DSP::ThreeBandCrossover> ("ThreeBandCrossover")
 		.addConstructor<void (*) ()> ()
