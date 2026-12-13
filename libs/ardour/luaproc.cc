@@ -161,6 +161,7 @@ LuaProc::init ()
 		.addFunction ("queue_draw", &LuaProc::queue_draw)
 		.addFunction ("shmem", &LuaProc::instance_shm)
 		.addFunction ("table", &LuaProc::instance_ref)
+		.addCFunction ("script_slice", &LuaProc::script_slice)
 		.addFunction ("route", &LuaProc::route)
 		.addFunction ("unique_id", &LuaProc::unique_id)
 		.addFunction ("name", &LuaProc::name)
@@ -208,6 +209,25 @@ LuaProc::lua_print (std::string s) {
 	 * (see also fe0e997335c34af0d71e7536fd507e1cab322d24)
 	 */
 	PBD::info << "LuaProc: " << s << endmsg;
+}
+
+/* Read a bounded part of this instance's own serialized source. A DSP
+ * can keep large coefficient banks in comments and decode them into
+ * DspShm during initialization, without retaining the full text a second
+ * time in its fixed Lua pool. The start follows Lua string indexing.
+ * This creates a Lua string and is intended for setup, not audio I/O. */
+int
+LuaProc::script_slice (lua_State* L)
+{
+	const lua_Integer first = luaL_checkinteger (L, 2);
+	const lua_Integer count = luaL_checkinteger (L, 3);
+	const lua_Integer size  = static_cast<lua_Integer> (_script.size ());
+	const lua_Integer start = first < 0 ? size + first : first - 1;
+	if (start < 0 || start > size || count < 0 || count > 8192 || count > size - start) {
+		return luaL_error (L, "Invalid script slice");
+	}
+	lua_pushlstring (L, _script.data () + start, count);
+	return 1;
 }
 
 bool

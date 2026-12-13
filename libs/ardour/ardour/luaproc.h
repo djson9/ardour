@@ -128,6 +128,7 @@ public:
 
 	DSP::DspShm* instance_shm () { return &lshm; }
 	LuaTableRef* instance_ref () { return &lref; }
+	int script_slice (lua_State*);
 
 	struct FactoryPreset {
 		std::string               name;
