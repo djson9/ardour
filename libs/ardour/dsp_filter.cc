@@ -41,6 +41,68 @@
 
 using namespace ARDOUR::DSP;
 
+bool
+WindowedSum::set_weight (size_t index, double value)
+{
+	if (index >= _window.size () || !isfinite_local (value)) {
+		return false;
+	}
+	_window[index] = value;
+	return true;
+}
+
+void
+WindowedSum::clear ()
+{
+	std::fill (_sum.begin (), _sum.end (), 0.);
+}
+
+bool
+WindowedSum::add (DspShm& source, size_t from, size_t weight, size_t to, size_t count)
+{
+	if (from > source.size () || weight > _window.size () || to > _sum.size ()
+	    || count > source.size () - from || count > _window.size () - weight || count > _sum.size () - to) {
+		return false;
+	}
+	if (count == 0) {
+		return true;
+	}
+	const float* src = source.to_float (from);
+	if (!src) {
+		return false;
+	}
+	for (size_t i = 0; i < count; ++i) {
+		_sum[to + i] += src[i] * _window[weight + i];
+	}
+	return true;
+}
+
+void
+DspShm::reverse ()
+{
+	if (_data) {
+		float* data = static_cast<float*> (_data);
+		std::reverse (data, data + _size);
+	}
+}
+
+bool
+DspShm::sum_difference (DspShm& other, double scale)
+{
+	if (this == &other || !_data || !other._data || _size != other._size || !isfinite_local (scale)) {
+		return false;
+	}
+	float* left  = static_cast<float*> (_data);
+	float* right = static_cast<float*> (other._data);
+	for (size_t i = 0; i < _size; ++i) {
+		const double x = left[i];
+		const double y = right[i];
+		left[i]        = (x + y) * scale;
+		right[i]       = (x - y) * scale;
+	}
+	return true;
+}
+
 void
 ARDOUR::DSP::memset (float* data, const float val, const uint32_t n_samples)
 {

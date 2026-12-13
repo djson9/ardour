@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 #include <assert.h>
 #include <glib.h>
 #include <glibmm.h>
@@ -84,6 +85,16 @@ namespace ARDOUR { namespace DSP {
 				memset (_data, 0, sizeof(float) * _size);
 			}
 
+			size_t size () const { return _size; }
+
+			/** Reverse all float samples in place. */
+			void reverse ();
+
+			/** Replace two equally sized, distinct float buffers with
+			 * their scaled sum and scaled difference, respectively.
+			 */
+			bool sum_difference (DspShm& other, double scale);
+
 			/** access memory as float array
 			 *
 			 * @param off offset in shared memory region
@@ -141,6 +152,30 @@ namespace ARDOUR { namespace DSP {
 		private:
 			void* _data;
 			size_t _size;
+	};
+
+	/** Overlap-add into a fixed-size double buffer. The window and
+	 * accumulation buffers are allocated at construction. All offsets
+	 * are zero based. No per-span array views are allocated in Lua.
+	 */
+	class WindowedSum {
+	public:
+		WindowedSum (size_t capacity, size_t width)
+			: _sum (capacity, 0.)
+			, _window (width, 0.)
+		{}
+
+		bool set_weight (size_t index, double value);
+		void clear ();
+		bool add (DspShm& source, size_t from, size_t weight, size_t to, size_t count);
+
+		double sample (size_t index) const {
+			return index < _sum.size () ? _sum[index] : 0.;
+		}
+
+	private:
+		std::vector<double> _sum;
+		std::vector<double> _window;
 	};
 
 	/** lua wrapper to memset() */

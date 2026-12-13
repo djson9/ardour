@@ -290,6 +290,7 @@ CLASSKEYS(ARDOUR::ControlProtocolInfo);
 CLASSKEYS(ARDOUR::ControlProtocolManager);
 CLASSKEYS(ARDOUR::CoreSelection);
 CLASSKEYS(ARDOUR::DSP::DspShm);
+CLASSKEYS(ARDOUR::DSP::WindowedSum);
 CLASSKEYS(ARDOUR::DataType);
 CLASSKEYS(ARDOUR::FluidSynth);
 CLASSKEYS(ARDOUR::InternalSend);
@@ -3539,10 +3540,20 @@ LuaBindings::common (lua_State* L)
 		.addConst ("Stereo", DSP::Convolver::Stereo)
 		.endNamespace ()
 
+		.beginClass <DSP::WindowedSum> ("WindowedSum")
+		.addConstructor<void (*) (size_t, size_t)> ()
+		.addFunction ("set_weight", &DSP::WindowedSum::set_weight)
+		.addFunction ("clear", &DSP::WindowedSum::clear)
+		.addFunction ("add", &DSP::WindowedSum::add)
+		.addFunction ("sample", &DSP::WindowedSum::sample)
+		.endClass ()
+
 		.beginClass <DSP::DspShm> ("DspShm")
 		.addConstructor<void (*) (size_t)> ()
 		.addFunction ("allocate", &DSP::DspShm::allocate)
 		.addFunction ("clear", &DSP::DspShm::clear)
+		.addFunction ("reverse", &DSP::DspShm::reverse)
+		.addFunction ("sum_difference", &DSP::DspShm::sum_difference)
 		.addFunction ("to_float", &DSP::DspShm::to_float)
 		.addFunction ("to_int", &DSP::DspShm::to_int)
 		.addFunction ("atomic_set_int", &DSP::DspShm::atomic_set_int)
