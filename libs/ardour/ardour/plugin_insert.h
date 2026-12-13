@@ -323,6 +323,7 @@ private:
 	bool _source_normalized_ramp : 1;
 	bool _source_prime_mix : 1;
 	bool _source_curve_subframes : 1;
+	bool _source_limit_negative_preroll : 1;
 	int16_t _source_automation_port;
 
 	Match private_can_support_io_configuration (ChanCount const &, ChanCount &) const;

@@ -79,6 +79,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _source_normalized_ramp (false)
 	, _source_prime_mix (false)
 	, _source_curve_subframes (false)
+	, _source_limit_negative_preroll (false)
 	, _source_automation_port (-1)
 	, _latency_changed (false)
 	, _source_preroll_limit (0)
@@ -1517,9 +1518,10 @@ PluginInsert::silence (samplecnt_t nframes, samplepos_t start_sample)
 
 /* Some adaptive effects learn from every block the host supplies, including
  * stopped cycles before export starts. A source project may specify how many frames
- * of this initial silence reached an insert. Never discard moving transport,
- * nonzero input, an auxiliary input, or a partial processing block. Once
- * playback or live input has started, process all future cycles normally.
+ * of this initial silence reached an insert. During export the session can
+ * also supply whole negative-time cycles to compensate a longer parallel
+ * path. A marked insert can count those cycles towards the same limit.
+ * Process normally from the first timeline block or live input onwards.
  */
 bool
 PluginInsert::skip_source_preroll (BufferSet& bufs, samplepos_t start, samplepos_t end, double speed, pframes_t nframes)
@@ -1527,7 +1529,11 @@ PluginInsert::skip_source_preroll (BufferSet& bufs, samplepos_t start, samplepos
 	if (_source_preroll_done == UINT16_MAX) {
 		return false;
 	}
-	if (speed != 0 || start != 0 || end != 0 ||
+	const bool stopped = speed == 0 && start == 0 && end == 0;
+	const bool before_origin = _source_limit_negative_preroll && speed == 1 && start < 0 &&
+	                           end <= 0 && start + nframes == end &&
+	                           !_session.transport_rolling () && _session.transport_sample () == 0;
+	if ((!stopped && !before_origin) ||
 	    !nframes || _source_preroll_limit % nframes != 0 || _sidechain ||
 	    _configured_in.n_audio () != 2 || _configured_out.n_audio () != 2 ||
 	    _configured_in.n_midi () || _configured_out.n_midi () || bufs.count ().n_audio () < 2) {
@@ -3153,6 +3159,9 @@ PluginInsert::state () const
 		node.set_property ("live-input-time", true);
 		if (_source_preroll_limit) {
 			node.set_property ("live-silent-preroll-frames", static_cast<uint32_t> (_source_preroll_limit));
+			if (_source_limit_negative_preroll) {
+				node.set_property ("live-limit-negative-preroll", true);
+			}
 		}
 		if (_source_upstream_latency) {
 			node.set_property ("live-upstream-latency", _source_upstream_latency);
@@ -3229,6 +3238,7 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	    node.get_property ("live-silent-preroll-frames", preroll_frames) && preroll_frames < UINT16_MAX) {
 		_source_preroll_limit = static_cast<uint16_t> (preroll_frames);
 	}
+	_source_limit_negative_preroll = _source_preroll_limit && node.get_property ("live-limit-negative-preroll", flag) && flag;
 	_source_upstream_latency = 0;
 	if (_source_input_time && (type == ARDOUR::VST3 || type == ARDOUR::AudioUnit || _source_kickstart_mix)) {
 		node.get_property ("live-upstream-latency", _source_upstream_latency);
