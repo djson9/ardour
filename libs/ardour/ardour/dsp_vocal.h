@@ -60,6 +60,22 @@ private:
 	std::unique_ptr<State> _state;
 };
 
+/** Stereo-linked expansion with a second, bounded detector refining the
+ * gains at 16-frame intervals. Same latency as HistoryTransientGain.
+ */
+class LIBARDOUR_API SubframeTransientGain {
+public:
+	SubframeTransientGain ();
+	~SubframeTransientGain ();
+	bool load (DspShm&);
+	void reset ();
+	void process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount);
+
+private:
+	struct State;
+	std::unique_ptr<State> _state;
+};
+
 /** Minimum-phase resonance attenuation using a stereo-linked 160-band
  * detector. Fixed latency of 2048 frames, including look-ahead and overlap.
  */

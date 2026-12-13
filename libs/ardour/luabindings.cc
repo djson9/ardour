@@ -3575,6 +3575,13 @@ LuaBindings::common (lua_State* L)
 		.addFunction ("process", &DSP::HistoryTransientGain::process)
 		.endClass ()
 
+		.beginClass <DSP::SubframeTransientGain> ("SubframeTransientGain")
+		.addConstructor<void (*) ()> ()
+		.addFunction ("load", &DSP::SubframeTransientGain::load)
+		.addFunction ("reset", &DSP::SubframeTransientGain::reset)
+		.addFunction ("process", &DSP::SubframeTransientGain::process)
+		.endClass ()
+
 		.beginClass <DSP::ResonanceReduction> ("ResonanceReduction")
 		.addConstructor<void (*) ()> ()
 		.addFunction ("load", &DSP::ResonanceReduction::load)

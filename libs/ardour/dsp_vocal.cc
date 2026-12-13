@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "ardour/ardour.h"
@@ -79,7 +80,9 @@ struct Affine {
 
 // One centered three-tap layer. Streaming the center tap as a delayed skip
 // keeps time alignment independent of the host's callback boundaries.
-template <size_t Width, size_t Bands>
+// Keep the legacy and subframe filters in separate instantiations. Sharing
+// their inner loop changes inlining and floating point contraction on arm64.
+template <size_t Width, size_t Bands, bool Fine = false>
 struct TimeLayer : Affine<Width, Width, 3> {
 	typedef std::array<float, Width> Point;
 	typedef std::array<Point, Bands> Row;
@@ -274,10 +277,114 @@ TransientGain::process (float* left, float* right, float* out_l, float* out_r, u
 // operates at 750 Hz and has no transport or file-position input.
 namespace ARDOUR { namespace DSP {
 
-template <size_t Width, bool History>
+// Retain the per-block inputs until the corresponding history prediction
+// becomes available. The second detector predicts four small changes to
+// the existing gain ramp instead of predicting the absolute level again.
+struct SubframeDetector {
+	using Layer = TimeLayer<48, 1>;
+	using Measurement = std::array<double, 8>;
+	using Gains = std::array<float, 4>;
+	enum { Stride = 16, Ahead = 1 + 2 + 4 + 4 };
+
+	Affine<224, 48> start;
+	std::array<Layer, 4> layers;
+	Affine<48, 4> end;
+	std::array<std::array<float, 160>, 32> blocks;
+	std::array<float, Ahead + 2> coarse;
+	std::array<Measurement, 4> detail;
+
+	static constexpr size_t count = decltype (start)::count + 4 * Layer::count + decltype (end)::count;
+
+	SubframeDetector ()
+	{
+		for (size_t i = 0; i < layers.size (); ++i) {
+			layers[i].init (1u << std::min (i, size_t (2)));
+		}
+	}
+
+	void clear ()
+	{
+		blocks.fill ({});
+		coarse.fill (0.f);
+		detail.fill ({});
+		for (auto& v : layers) {
+			v.clear ();
+		}
+	}
+
+	void load (float const*& weights)
+	{
+		start.load (weights);
+		for (auto& v : layers) {
+			v.load (weights);
+		}
+		end.load (weights);
+	}
+
+	void accumulate (size_t i, double x, double side, double dx, double low, double hot, double peak)
+	{
+		Measurement& d = detail[i / Stride];
+		d[0] += x * x;
+		d[1] += side * side;
+		d[2] += dx * dx;
+		d[3] += low * low;
+		d[4] = std::max (d[4], x * x);
+		d[5] += x * x * x * x;
+		d[6] += hot;
+		d[7] += peak;
+	}
+
+	Gains predict (uint64_t frame, std::array<float, 128> const& features,
+	               std::array<float, 64> const& hidden, float gain)
+	{
+		constexpr double n = 2. * Stride;
+		constexpr double divisor[] = { .07 * n, .015 * n, .01 * n, .017 * n, .48, .015 * n, .012 * n, .005 * n };
+		auto& block = blocks[frame % blocks.size ()];
+		std::copy (features.begin (), features.end (), block.begin ());
+		auto dst = block.begin () + features.size ();
+		for (auto& d : detail) {
+			for (size_t j = 0; j < d.size (); ++j) {
+				*dst++ = std::log1p (15. * d[j] / divisor[j]) / 1.62;
+			}
+			d.fill (0.);
+		}
+		// HistoryTransientGain has 31 blocks of lookahead.
+		auto const& source = blocks[(frame + 1) % blocks.size ()];
+		decltype (start)::Input input;
+		std::copy (source.begin (), source.end (), input.begin ());
+		for (size_t i = 0; i < hidden.size (); ++i) {
+			input[source.size () + i] = hidden[i] * .4f;
+		}
+		Layer::Row state;
+		state[0] = start.map (input);
+		for (auto& v : state[0]) {
+			v = std::tanh (v);
+		}
+		for (auto& layer : layers) {
+			layer.push (state, frame);
+		}
+		auto const residual = end.map (state[0]);
+		coarse[frame % coarse.size ()] = gain;
+		const float left   = coarse[(frame + 1) % coarse.size ()];
+		const float center = coarse[(frame + 2) % coarse.size ()];
+		const float right  = coarse[(frame + 3) % coarse.size ()];
+		Gains result {{
+			.375f * left + .625f * center, .125f * left + .875f * center,
+			.875f * center + .125f * right, .625f * center + .375f * right
+		}};
+		for (size_t i = 0; i < result.size (); ++i) {
+			result[i] = limited (result[i] + .35f * std::tanh (residual[i]) * (result[i] + .002f), 1.62f);
+		}
+		return result;
+	}
+};
+
+struct NoSubframes {};
+
+template <size_t Width, bool History, bool Subframes = false>
 struct TransientDetector {
 	enum { Hop = 64, Delay = 3072, Hold = 300, Lookahead = 31 * Hop };
-	typedef TimeLayer<Width, 1> Layer;
+	typedef TimeLayer<Width, 1, Subframes> Layer;
 	typedef std::array<double, 12> Statistics;
 	typedef Affine<History ? 128 : 68, Width> Projection;
 
@@ -296,10 +403,13 @@ struct TransientDetector {
 	std::array<Statistics, History ? 4 : 0> long_average;
 	std::array<double, History ? 4 : 0> long_decay;
 	double low[2], previous[2], difference[2];
+	typename std::conditional<Subframes, SubframeDetector, NoSubframes>::type sub;
 
 	TransientDetector () : ready (false)
 	{
 		static_assert (Lookahead + 3 * Hop < Delay, "Transient detector exceeds the available latency");
+		static_assert (!Subframes || (History && Width == 64 &&
+		               Lookahead + (SubframeDetector::Ahead + 2) * Hop < Delay), "Invalid refinement configuration");
 		for (size_t i = 0; i < layers.size (); ++i) {
 			layers[i].init (1u << i);
 		}
@@ -326,6 +436,9 @@ struct TransientDetector {
 		peaks.fill (0.);
 		smoothed.fill (Statistics {});
 		long_average.fill (Statistics {});
+		if constexpr (Subframes) {
+			sub.clear ();
+		}
 		for (size_t ch = 0; ch < 2; ++ch) {
 			low[ch] = previous[ch] = difference[ch] = 0.;
 		}
@@ -333,7 +446,8 @@ struct TransientDetector {
 
 	bool load (DspShm& model)
 	{
-		if (!check_model (model, start.count + layers.size () * Layer::count + end.count)) {
+		constexpr size_t extra = Subframes ? SubframeDetector::count : 0;
+		if (!check_model (model, start.count + layers.size () * Layer::count + end.count + extra)) {
 			return false;
 		}
 		float const* p = model.to_float (0);
@@ -342,6 +456,9 @@ struct TransientDetector {
 			layer.load (p);
 		}
 		end.load (p);
+		if constexpr (Subframes) {
+			sub.load (p);
+		}
 		ready = true;
 		reset ();
 		return true;
@@ -391,9 +508,14 @@ struct TransientDetector {
 				result[11] += fraction (level, .977, .023);
 				if constexpr (History) {
 					const double amplitude = std::abs (x);
-					absolute[9] += fraction (amplitude, .9, .08);
-					absolute[10] += fraction (amplitude, .985, .0149);
+					const double hot = fraction (amplitude, .9, .08);
+					const double peak_fraction = fraction (amplitude, .985, .0149);
+					absolute[9] += hot;
+					absolute[10] += peak_fraction;
 					absolute[11] += fraction (amplitude, .9999, .0001);
+					if constexpr (Subframes) {
+						sub.accumulate (i, x, side, dx, low[ch], hot, peak_fraction);
+					}
 				}
 			}
 		}
@@ -468,6 +590,20 @@ struct TransientDetector {
 		float const logit = end.map (state[0])[0] * 2.f;
 		constexpr float max_gain = History ? 1.62f : 1.5f;
 		float const gain = limited (.1f * std::log1p (std::exp (std::min (logit, 10.f * max_gain))), max_gain);
+		if constexpr (Subframes) {
+			auto const refined = sub.predict (frame, features, state[0], gain);
+			constexpr size_t stride = SubframeDetector::Stride;
+			constexpr size_t lead = Lookahead + SubframeDetector::Ahead * Hop + stride / 2;
+			size_t j = (pos + Delay - lead) % Delay;
+			for (float target : refined) {
+				for (size_t i = 0; i < stride; ++i) {
+					boost[j] = last + (target - last) * ((i + .5f) / stride);
+					j = (j + 1) % Delay;
+				}
+				last = target;
+			}
+			return;
+		}
 		size_t const first = (pos + Delay - Lookahead - Hop / 2) % Delay;
 		for (size_t i = 0; i < Hop; ++i) {
 			boost[(first + i) % Delay] = last + (gain - last) * ((i + .5f) / Hop);
@@ -480,6 +616,7 @@ struct TransientDetector {
 
 struct AdaptiveTransientGain::State : TransientDetector<24, false> {};
 struct HistoryTransientGain::State : TransientDetector<64, true> {};
+struct SubframeTransientGain::State : TransientDetector<64, true, true> {};
 
 AdaptiveTransientGain::AdaptiveTransientGain () : _state (new State) {}
 AdaptiveTransientGain::~AdaptiveTransientGain () = default;
@@ -498,6 +635,27 @@ AdaptiveTransientGain::reset ()
 
 void
 AdaptiveTransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
+{
+	transient_process (*_state, left, right, out_l, out_r, count, amount);
+}
+
+SubframeTransientGain::SubframeTransientGain () : _state (new State) {}
+SubframeTransientGain::~SubframeTransientGain () = default;
+
+bool
+SubframeTransientGain::load (DspShm& model)
+{
+	return _state->load (model);
+}
+
+void
+SubframeTransientGain::reset ()
+{
+	_state->reset ();
+}
+
+void
+SubframeTransientGain::process (float* left, float* right, float* out_l, float* out_r, uint32_t count, float amount)
 {
 	transient_process (*_state, left, right, out_l, out_r, count, amount);
 }
