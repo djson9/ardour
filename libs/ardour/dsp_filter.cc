@@ -22,6 +22,9 @@
 #include <cmath>
 #include <cstring>
 #include <stdlib.h>
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
 
 #include "ardour/ardour.h"
 #include "ardour/buffer.h"
@@ -41,6 +44,290 @@
 #endif
 
 using namespace ARDOUR::DSP;
+
+namespace {
+/* Export workers can inherit a different floating-point environment
+ * from the engine callback. Keep the crossover tail deterministic and
+ * restore the caller's denormal settings before processing other DSP. */
+class CrossoverDenormals {
+public:
+#if defined(__aarch64__)
+	CrossoverDenormals ()
+	{
+		__asm__ __volatile__ ("mrs %0, fpcr" : "=r" (saved) :: "memory");
+		if (!(saved & (1u << 24))) {
+			set (saved | (1u << 24));
+		}
+	}
+	~CrossoverDenormals ()
+	{
+		if (!(saved & (1u << 24))) {
+			set (saved);
+		}
+	}
+private:
+	static void set (uint64_t value)
+	{
+		__asm__ __volatile__ ("msr fpcr, %0\n\tisb" :: "r" (value) : "memory");
+	}
+	uint64_t saved;
+#elif defined(__SSE2__)
+	CrossoverDenormals () : saved (_mm_getcsr ()) { _mm_setcsr (saved | 0x8040u); }
+	~CrossoverDenormals () { _mm_setcsr (saved | (_mm_getcsr () & 0x3fu)); }
+private:
+	unsigned int saved;
+#else
+	CrossoverDenormals () {}
+#endif
+};
+}
+
+ThreeBandCrossover::ThreeBandCrossover ()
+{
+	reset ();
+	set_crossover (false, 100., 48000.);
+	set_crossover (true, 2500., 48000.);
+}
+
+void
+ThreeBandCrossover::reset ()
+{
+	_up   = HalfBand {};
+	_down = HalfBand {};
+	_odd  = 0;
+	for (Section& s : _filter) {
+		s.x1 = s.x2 = s.y1 = s.y2 = 0;
+	}
+}
+
+bool
+ThreeBandCrossover::set_crossover (bool upper, double hz, double sample_rate)
+{
+	if (!(hz > 0 && hz < sample_rate * .5) || !isfinite_local (sample_rate)) {
+		return false;
+	}
+	/* Two identical second-order Butterworth sections per slope.
+	 * Use the rounded coefficient design of the single-precision path.
+	 */
+	const float w   = M_PI * hz / sample_rate;
+	const float cs  = std::cos (w);
+	const float a   = std::sin (w) / 1.414f;
+	const float inv = 1.f / (1.f + a);
+	const float a1  = -2.f * cs * inv;
+	float       a2  = (1.f - a) * inv;
+	float       lp  = (1.f - cs) * .5f * inv;
+	const float hp  = (1.f + cs) * .5f * inv;
+	/* At very low normalized frequencies rounding can put a pole at
+	 * DC. Keep a positive denominator and match its DC gain exactly.
+	 */
+	if (w < .003f) {
+		const double s = std::sin (M_PI * .5 * hz / sample_rate);
+		const double d = std::max (1. / 16777216., 4. * s * s * inv);
+		a2 = d - 1. - a1;
+		lp = .25 * (1. + a1 + a2);
+	}
+	if (!(a2 < 1.f && 1. + a1 + a2 > 0. && 1. - a1 + a2 > 0.)) {
+		return false;
+	}
+	auto configure = [this, a1, a2] (uint32_t k, float b0, float b1, float b2) {
+		Section& f = _filter[k];
+		f.b0 = b0;
+		f.b1 = b1;
+		f.b2 = b2;
+		f.a1 = a1;
+		f.a2 = a2;
+	};
+	const uint32_t base = upper ? 4 : 0;
+	for (uint32_t i = 0; i < 2; ++i) {
+		configure (base + i, lp, 2.f * lp, lp);
+		configure (base + i + 2, hp, -2.f * hp, hp);
+	}
+	configure (upper ? 8 : 9, a2, a1, 1.f);
+	return true;
+}
+
+void
+ThreeBandCrossover::set_mid_gain (float gain)
+{
+	if (isfinite_local (gain)) {
+		_mid_gain = gain;
+	}
+}
+
+inline float
+ThreeBandCrossover::HalfBand::process (float input, uint32_t phase)
+{
+	/* Interleave two four-section allpass chains. The phase difference
+	 * has equal alternating extrema up to 0.98 times the input Nyquist.
+	 * Keep the product rounded separately from the previous input.
+	 */
+	static const float coeff[] = { .07711508125f, .26596853137f, .48207062483f, .66510415077f,
+	                               .79682046175f, .88410151005f, .94125145674f, .98200541735f };
+	for (uint32_t k = phase; k < 8; k += 2) {
+		const volatile float delta = coeff[k] * (input - previous_output[k]);
+		const float output = previous_input[k] + delta;
+		previous_input[k]  = input;
+		previous_output[k] = output;
+		input = output;
+	}
+	return input;
+}
+
+inline float
+ThreeBandCrossover::Section::process (float x)
+{
+	/* Direct form I. Specify the operation order so rounding at the
+	 * feedback terms is consistent across compiler settings. */
+	float y = std::fma (b0, x, b1 * x1);
+	y = std::fma (b2, x2, y);
+	y = std::fma (-a1, y1, y);
+	y = std::fma (-a2, y2, y);
+	x2 = x1;
+	x1 = x;
+	y2 = y1;
+	y1 = y;
+	return y;
+}
+
+void
+ThreeBandCrossover::split (float* input, float* low, float* mid, float* high, uint32_t count)
+{
+	CrossoverDenormals guard;
+	for (uint32_t i = 0; i < count; ++i) {
+		for (uint32_t p = 0; p < 2; ++p) {
+			const float x = _up.process (input[i], p);
+			const float u = _filter[3].process (_filter[2].process (x));
+			const float v = _filter[9].process (x);
+			*low++  = _filter[8].process (_filter[1].process (_filter[0].process (x)));
+			*mid++  = _filter[5].process (_filter[4].process (u)) * _mid_gain;
+			*high++ = _filter[7].process (_filter[6].process (v));
+		}
+	}
+}
+
+void
+ThreeBandCrossover::downsample (float* input, float* output, uint32_t count)
+{
+	CrossoverDenormals guard;
+	for (uint32_t i = 0; i < count; ++i) {
+		const float even = _down.process (*input++, 0);
+		output[i] = .5f * (even + _odd);
+		_odd = _down.process (*input++, 1);
+	}
+}
+
+void
+LinkedDynamics::reset (double power)
+{
+	_power = power >= 0 && isfinite_local (power) ? power : 0;
+}
+
+void
+LinkedDynamics::set_coefficients (double attack, double release)
+{
+	_attack  = std::min (1., std::max (0., attack));
+	_release = std::min (1., std::max (0., release));
+}
+
+void
+LinkedDynamics::set_levels (double input, double output, double amount, double width)
+{
+	_input  = .5 * input * input;
+	_gain   = input * output;
+	_amount = amount;
+	_width  = std::max (0., width);
+}
+
+void
+LinkedDynamics::set_curve (double above, double above_slope, double below, double below_slope)
+{
+	_above = above;
+	_above_slope = above_slope;
+	_below = below;
+	_below_slope = below_slope;
+}
+
+void
+LinkedDynamics::set_log2 (double a, double b, double c, double d)
+{
+	_log2[0] = a;
+	_log2[1] = b;
+	_log2[2] = c;
+	_log2[3] = d;
+	_custom_log = true;
+}
+
+void
+LinkedDynamics::set_exp2 (double a, double b, double c, double d)
+{
+	_exp2[0] = a;
+	_exp2[1] = b;
+	_exp2[2] = c;
+	_exp2[3] = d;
+	_custom_exp = true;
+}
+
+inline double
+LinkedDynamics::knee (double x) const
+{
+	if (x <= -.5 * _width) {
+		return 0.;
+	}
+	if (x >= .5 * _width) {
+		return x;
+	}
+	const double y = x + .5 * _width;
+	return .5 * y * y / _width;
+}
+
+inline double
+LinkedDynamics::level (double power) const
+{
+	power = std::max (1.e-15, power);
+	if (!_custom_log) {
+		return 10. * std::log10 (power);
+	}
+	int exponent;
+	const double x = std::frexp (std::sqrt (power), &exponent) * 2. - 1.;
+	const double f = _log2[0] + x * (_log2[1] + x * (_log2[2] + x * _log2[3]));
+	return 6.020599913279624 * (exponent - 1 + f);
+}
+
+inline double
+LinkedDynamics::gain (double db) const
+{
+	if (db == 0) {
+		return 1.;
+	}
+	const double octaves = std::min (100., std::max (-100., db / 6.020599913279624));
+	if (!_custom_exp) {
+		return std::exp2 (octaves);
+	}
+	const double k = std::floor (octaves);
+	const double x = octaves - k;
+	const double f = _exp2[0] + x * (_exp2[1] + x * (_exp2[2] + x * _exp2[3]));
+	return std::ldexp (f, static_cast<int> (k));
+}
+
+void
+LinkedDynamics::run (float* left, float* right, float* out_left, float* out_right, uint32_t count)
+{
+	CrossoverDenormals guard;
+	for (uint32_t i = 0; i < count; ++i) {
+		const double l = left[i];
+		const double r = right[i];
+		const double power = _input * (l * l + r * r);
+		/* A single-precision accumulator with double coefficients also
+		 * resolves long attack and release times at high sample rates. */
+		_power = static_cast<float> (power + (_power - power) * (power > _power ? _attack : _release));
+		const double db = level (_power);
+		const double above = _above_slope * knee (db - _above);
+		const double below = _below_slope * knee (_below - db);
+		const double scale = _gain * gain (_amount * (above + below));
+		out_left[i]  += l * scale;
+		out_right[i] += r * scale;
+	}
+}
 
 bool
 WindowedSum::set_weight (size_t index, double value)

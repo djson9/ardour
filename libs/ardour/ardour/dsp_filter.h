@@ -182,6 +182,64 @@ namespace ARDOUR { namespace DSP {
 		std::vector<double> _window;
 	};
 
+	/** Single-channel, 2x oversampled three-band crossover. Each band
+	 * buffer holds 2 * count floats. Each outer band includes an
+	 * allpass for the opposite split to align its phase.
+	 * Configuration changes preserve the delay lines.
+	 */
+	class LIBARDOUR_API ThreeBandCrossover {
+	public:
+		ThreeBandCrossover ();
+		void reset ();
+		bool set_crossover (bool upper, double hz, double sample_rate);
+		void set_mid_gain (float gain);
+		void split (float* input, float* low, float* mid, float* high, uint32_t count);
+		void downsample (float* input, float* output, uint32_t count);
+
+	private:
+		struct Section {
+			float x1, x2, y1, y2;
+			float b0, b1, b2, a1, a2;
+			float process (float input);
+		};
+		struct HalfBand {
+			float previous_input[8];
+			float previous_output[8];
+			float process (float input, uint32_t phase);
+		};
+		Section _filter[10];
+		HalfBand _up, _down;
+		float _odd;
+		float _mid_gain = 1.f;
+	};
+
+	/** Stereo-linked RMS gain computer with independent slopes above
+	 * and below threshold. Adds the result into an existing stereo pair.
+	 * Optional cubic curves operate on one octave's normalized argument.
+	 */
+	class LIBARDOUR_API LinkedDynamics {
+	public:
+		LinkedDynamics () = default;
+		void reset (double power);
+		void set_coefficients (double attack, double release);
+		void set_levels (double input, double output, double amount, double width);
+		void set_curve (double above, double above_slope, double below, double below_slope);
+		void set_log2 (double a, double b, double c, double d);
+		void set_exp2 (double a, double b, double c, double d);
+		void run (float* left, float* right, float* out_left, float* out_right, uint32_t count);
+
+	private:
+		float _power = 0;
+		double _input = .5, _gain = 1, _amount = 1, _width = 0;
+		double _attack = 0, _release = 0;
+		double _above = 0, _above_slope = 0, _below = 0, _below_slope = 0;
+		double _log2[4] = {}, _exp2[4] = {};
+		bool _custom_log = false, _custom_exp = false;
+		double knee (double excess) const;
+		double level (double power) const;
+		double gain (double db) const;
+	};
+
 	/** Trapezoidal state-variable filter. The state follows coefficient
 	 * changes and can be paused for silent intervals by omitting run().
 	 * Input, band and low taps mix independently of the filter input.
