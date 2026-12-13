@@ -76,6 +76,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _source_input_time (false)
 	, _source_ramp_automation (false)
 	, _source_gain_automation (false)
+	, _source_normalized_ramp (false)
 	, _source_automation_port (-1)
 	, _latency_changed (false)
 	, _source_preroll_limit (0)
@@ -963,6 +964,22 @@ PluginInsert::deliver_source_automation (AutomationControl& control, Evoral::Con
 		 * with slope and spacing determined by the unrounded span. */
 		const double span = ((*right)->when.superclocks () - (*left)->when.superclocks ()) / ticks;
 		auto line = [&] (samplepos_t point) {
+			if (_source_normalized_ramp && send_queue) {
+#ifdef __clang__
+#pragma float_control (precise, on)
+#endif
+				/* Linear percentage controls can be stored as two different
+				 * physical values for the same binary32 normalized anchor.
+				 * Round those endpoints, interpolate at the source sample
+				 * positions in double, then round the delivered point once. */
+				const double x = static_cast<float> ((low - descriptor.lower) / range);
+				const double y = static_cast<float> ((high - descriptor.lower) / range);
+				const double elapsed = point - a;
+				const double duration = ((*right)->when.superclocks () - (*left)->when.superclocks ())
+				                       * (double) _session.sample_rate () / Temporal::superclock_ticks_per_second ();
+				const float normalized = static_cast<float> (x + (y - x) * elapsed / duration);
+				return descriptor.lower + range * normalized;
+			}
 			return low + (high - low) * (point - a) / span;
 		};
 		if (b < boundary) {
@@ -3085,6 +3102,9 @@ PluginInsert::state () const
 		const char* port = _source_gain_automation ? "live-gain-automation-port" :
 		                   _source_ramp_automation ? "live-filter-automation-port" : "live-vst3-automation-port";
 		node.set_property (port, _source_automation_port);
+		if (_source_normalized_ramp) {
+			node.set_property ("live-normalized-ramp", true);
+		}
 	}
 
 	/* remember actual i/o configuration (for later placeholder
@@ -3155,6 +3175,7 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	_source_gain_automation = type == ARDOUR::Lua && node.get_property ("live-gain-automation-port", source_port);
 	const bool source_filter = type == ARDOUR::Lua && !_source_gain_automation && node.get_property ("live-filter-automation-port", source_port);
 	const bool source_vst = type == ARDOUR::VST3 && node.get_property ("live-vst3-automation-port", source_port);
+	_source_normalized_ramp = source_vst && node.get_property ("live-normalized-ramp", flag) && flag;
 	_source_ramp_automation = false;
 	if ((_source_gain_automation || source_filter || source_vst) && source_port >= 0 && source_port <= INT16_MAX) {
 		_source_automation_port = source_port;
