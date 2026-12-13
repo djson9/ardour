@@ -239,7 +239,18 @@ LuaProc::load_script ()
 	}
 
 	lua_State* L = lua.getState ();
-	lua.do_command (_script);
+	/* luaL_dostring also uses the full source as the chunk name. Large
+	 * embedded tables would occupy the real-time pool twice. Keep the
+	 * source in _script for serialization and use a short debug name. */
+	const std::string chunk_name = "=" + lpi->name;
+	if (luaL_loadbuffer (L, _script.data (), _script.size (), chunk_name.c_str ()) != LUA_OK
+	    || lua_pcall (L, 0, 0, 0) != LUA_OK) {
+		const char* message = lua_tostring (L, -1);
+		PBD::error << string_compose (_("Lua DSP initialization failed for %1: %2"), lpi->name,
+		                              message ? message : _("unknown error")) << endmsg;
+		lua_pop (L, 1);
+		return true;
+	}
 
 	// check if script has a DSP callback
 	luabridge::LuaRef lua_dsp_run = luabridge::getGlobal (L, "dsp_run");
