@@ -104,6 +104,61 @@ DspShm::sum_difference (DspShm& other, double scale)
 }
 
 void
+StateVariable::reset ()
+{
+	_s = _t = _prev = 0.f;
+}
+
+void
+StateVariable::set_coefficients (float alpha, float beta, float gamma, float drive)
+{
+	_alpha = alpha;
+	_beta  = beta;
+	_gamma = gamma;
+	_drive = drive;
+}
+
+void
+StateVariable::set_mix (float direct, float band, float low)
+{
+	_direct = direct;
+	_band   = band;
+	_low    = low;
+}
+
+/* Preserve individual single-precision rounding steps even when built
+ * with fast-math. In particular, a fused update changes subsequent states.
+ */
+static inline float
+svf_float (float value)
+{
+	volatile float rounded = value;
+	return rounded;
+}
+
+void
+StateVariable::run (float* data, uint32_t count)
+{
+	float s = _s;
+	float t = _t;
+	float prev = _prev;
+	for (uint32_t i = 0; i < count; ++i) {
+		const float x = data[i];
+		const float v = svf_float (_drive * x);
+		const float r = svf_float (v + svf_float (prev - 2.f * t));
+		const float p = svf_float (svf_float (s - svf_float (2.f * _alpha * s)) + svf_float (_beta * r));
+		const float q = svf_float (svf_float (t + svf_float (2.f * _beta * s)) + svf_float (_gamma * r));
+		data[i] = svf_float (svf_float (_direct * x) + svf_float (_band * p)) + svf_float (_low * q);
+		prev = v;
+		s = p;
+		t = q;
+	}
+	_s = s;
+	_t = t;
+	_prev = prev;
+}
+
+void
 ARDOUR::DSP::memset (float* data, const float val, const uint32_t n_samples)
 {
 	for (uint32_t i = 0; i < n_samples; ++i) {

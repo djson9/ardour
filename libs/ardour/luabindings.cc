@@ -289,6 +289,7 @@ CLASSKEYS(ARDOUR::ChanMapping);
 CLASSKEYS(ARDOUR::ControlProtocolInfo);
 CLASSKEYS(ARDOUR::ControlProtocolManager);
 CLASSKEYS(ARDOUR::CoreSelection);
+CLASSKEYS(ARDOUR::DSP::StateVariable);
 CLASSKEYS(ARDOUR::DSP::DspShm);
 CLASSKEYS(ARDOUR::DSP::WindowedSum);
 CLASSKEYS(ARDOUR::DataType);
@@ -3539,6 +3540,14 @@ LuaBindings::common (lua_State* L)
 		.addConst ("MonoToStereo", DSP::Convolver::MonoToStereo)
 		.addConst ("Stereo", DSP::Convolver::Stereo)
 		.endNamespace ()
+
+		.beginClass <DSP::StateVariable> ("StateVariable")
+		.addConstructor<void (*) ()> ()
+		.addFunction ("set_coefficients", &DSP::StateVariable::set_coefficients)
+		.addFunction ("set_mix", &DSP::StateVariable::set_mix)
+		.addFunction ("reset", &DSP::StateVariable::reset)
+		.addFunction ("run", &DSP::StateVariable::run)
+		.endClass ()
 
 		.beginClass <DSP::WindowedSum> ("WindowedSum")
 		.addConstructor<void (*) (size_t, size_t)> ()

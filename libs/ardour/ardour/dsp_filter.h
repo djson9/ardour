@@ -178,6 +178,29 @@ namespace ARDOUR { namespace DSP {
 		std::vector<double> _window;
 	};
 
+	/** Trapezoidal state-variable filter. The state follows coefficient
+	 * changes and can be paused for silent intervals by omitting run().
+	 * Input, band and low taps mix independently of the filter input.
+	 */
+	class LIBARDOUR_API StateVariable {
+	public:
+		StateVariable () { reset (); }
+		void reset ();
+		void set_coefficients (float alpha, float beta, float gamma, float drive);
+		void set_mix (float direct, float band, float low);
+		void run (float* data, uint32_t count);
+
+	private:
+		float _alpha  = 0;
+		float _beta   = 0;
+		float _gamma  = 0;
+		float _drive  = 1;
+		float _direct = 1;
+		float _band   = 0;
+		float _low    = 0;
+		float _s, _t, _prev;
+	};
+
 	/** lua wrapper to memset() */
 	void memset (float *data, const float val, const uint32_t n_samples);
 	/** matrix multiply
