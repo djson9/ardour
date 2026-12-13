@@ -188,6 +188,8 @@ namespace ARDOUR { namespace DSP {
 		void reset ();
 		void set_coefficients (float alpha, float beta, float gamma, float drive);
 		void set_mix (float direct, float band, float low);
+		/* g = tan (pi * cutoff / sample-rate), damping = 1/Q. */
+		void set_cutoff (float g, float damping, uint32_t frames);
 		void run (float* data, uint32_t count);
 
 	private:
@@ -199,6 +201,10 @@ namespace ARDOUR { namespace DSP {
 		float _band   = 0;
 		float _low    = 0;
 		float _s, _t, _prev;
+		float _alpha_step = 0;
+		float _beta_step  = 0;
+		float _gamma_step = 0;
+		uint32_t _remaining = 0;
 	};
 
 	/** lua wrapper to memset() */

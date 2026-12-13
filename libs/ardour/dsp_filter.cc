@@ -108,6 +108,7 @@ void
 StateVariable::reset ()
 {
 	_s = _t = _prev = 0.f;
+	_remaining = 0;
 }
 
 void
@@ -117,6 +118,7 @@ StateVariable::set_coefficients (float alpha, float beta, float gamma, float dri
 	_beta  = beta;
 	_gamma = gamma;
 	_drive = drive;
+	_remaining = 0;
 }
 
 void
@@ -141,6 +143,36 @@ svf_float (float value)
 	return (bits & 0x7f800000u) ? result : 0.f;
 }
 
+/* Retune the existing integrators by moving all three filter coefficients
+ * together. A new target can interrupt an earlier move. Accumulate the
+ * rounded steps exactly as processed, even at the end of the ramp. */
+void
+StateVariable::set_cutoff (float g, float damping, uint32_t frames)
+{
+#ifdef __clang__
+#pragma float_control (precise, on)
+#endif
+	if (!isfinite_local (g) || !isfinite_local (damping) || g < 0 || damping < 0) {
+		return;
+	}
+	const float sum   = svf_float (g + damping);
+	const float beta  = svf_float (g / svf_float (1.f + svf_float (g * sum)));
+	const float alpha = svf_float (beta * sum);
+	const float gamma = svf_float (beta * g);
+	if (!isfinite_local (alpha) || !isfinite_local (gamma)) {
+		return;
+	}
+	if (!frames) {
+		set_coefficients (alpha, beta, gamma, _drive);
+		return;
+	}
+	const float scale = svf_float (1.f / frames);
+	_alpha_step = svf_float (svf_float (alpha - _alpha) * scale);
+	_beta_step  = svf_float (svf_float (beta - _beta) * scale);
+	_gamma_step = svf_float (svf_float (gamma - _gamma) * scale);
+	_remaining = frames;
+}
+
 void
 StateVariable::run (float* data, uint32_t count)
 {
@@ -158,6 +190,12 @@ StateVariable::run (float* data, uint32_t count)
 		prev = v;
 		s = p;
 		t = q;
+		if (_remaining) {
+			_alpha = svf_float (_alpha + _alpha_step);
+			_beta  = svf_float (_beta + _beta_step);
+			_gamma = svf_float (_gamma + _gamma_step);
+			--_remaining;
+		}
 	}
 	_s = s;
 	_t = t;
