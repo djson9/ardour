@@ -552,6 +552,32 @@ namespace ARDOUR { namespace DSP {
 		bool _branch;
 	};
 
+	/** Linked feedback compressor with two release reservoirs, AC
+	 * coupling and an optional soft ceiling. The script maps user
+	 * controls to coefficients once per block.
+	 */
+	class LIBARDOUR_API FeedbackCompressor {
+	public:
+		FeedbackCompressor ();
+		void reset ();
+		void detector (double hp_in, double hp_out, double normalize, double feedback);
+		void attack (double response, double pole, double second, double scale);
+		void release (double share, double fast, double slow);
+		void output (double maximum, double dry, double wet, bool clip, double knee, double width);
+		void process (float* left, float* right, float* out_l, float* out_r, uint32_t frames);
+
+	private:
+		static double charge (double left, double right, double state, double fast);
+		double clip (double input) const;
+		double _hp_in, _hp_out, _normalize, _feedback;
+		double _response, _pole, _second, _scale;
+		double _share, _release, _sustain;
+		double _maximum, _dry, _wet, _knee, _width;
+		bool _clip;
+		double _dc_l, _dc_r, _low_l, _low_r, _previous_l, _previous_r;
+		double _fast, _slow, _last, _older, _third, _current;
+	};
+
 	/** Odd-symmetric waveshaper with a linear region and a cubic Hermite
 	 * transition to a constant ceiling. Abscissas are uniformly spaced.
 	 * filter-in -> shape -> filter-out remains under the script's control.

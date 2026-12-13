@@ -1215,6 +1215,197 @@ OneShotMixer::write (float* left, float* right, uint32_t frames) const
 	return true;
 }
 
+FeedbackCompressor::FeedbackCompressor ()
+{
+	detector (0., 0., 1., 1.);
+	attack (0., 0., 0., 0.);
+	release (0., 0., 0.);
+	output (0., 1., 0., false, 1., 1.);
+	reset ();
+}
+
+void
+FeedbackCompressor::reset ()
+{
+	_dc_l = _dc_r = _low_l = _low_r = _previous_l = _previous_r = 0.;
+	_fast = _slow = _last = _older = _third = _current = 0.;
+}
+
+void
+FeedbackCompressor::detector (double hp_in, double hp_out, double normalize, double feedback)
+{
+	_hp_in = hp_in;
+	_hp_out = hp_out;
+	_normalize = normalize;
+	_feedback = feedback;
+}
+
+void
+FeedbackCompressor::attack (double response, double pole, double second, double scale)
+{
+	_response = response;
+	_pole = pole;
+	_second = second;
+	_scale = scale;
+}
+
+void
+FeedbackCompressor::release (double share, double fast, double slow)
+{
+	_share = share;
+	_release = fast;
+	_sustain = slow;
+}
+
+void
+FeedbackCompressor::output (double maximum, double dry, double wet, bool enable, double knee, double width)
+{
+	_maximum = maximum;
+	_dry = dry;
+	_wet = wet;
+	_clip = enable && width > 0.;
+	_knee = knee;
+	_width = width;
+}
+
+double
+FeedbackCompressor::clip (double input) const
+{
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+	const double amplitude = std::abs (input);
+	if (amplitude <= _knee) {
+		return input;
+	}
+	const double u = std::min (1., (amplitude - _knee) / _width);
+	const double value = _knee + _width * u * (1. - u * u * (1. - .5 * u));
+	return input < 0. ? -value : value;
+}
+
+/* An empirical stereo rectifier fit. Its two channels interact through a
+ * shared voltage. Retain the order of operations of the Lua reference,
+ * particularly where a small current can start or end an attack. */
+double
+FeedbackCompressor::charge (double a, double b, double state, double fast)
+{
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+	auto rectify = [] (double d) {
+		const double slope = .073898327327706;
+		const double width = .0093149065652949;
+		if (d >= width) {
+			return slope * d;
+		}
+		const double x = 1. - d / width;
+		if (x >= 9.) {
+			return 0.;
+		}
+		const double k = x / (x + 2.);
+		const double response = 1. + k * (.7176792528434 + k * (-1.9933845550334 + k * 1.9400480843137));
+		return slope * width * std::exp (-x * std::max (.4, response));
+	};
+	const double bias = -1.5953766052239e-05 - state * 3.4198876954872e-05;
+	const double target = .34632227978315 + state * (.17713839934006 + state * .00012970131798738);
+	auto drive = [=] (double x) {
+		double d = std::abs (x - bias) - target - .0068644099607728 * x;
+		const double curve = .0027793428053397 * d * d;
+		d += x < 0. ? -curve : curve;
+		return d + .0080427888182047 * d * state;
+	};
+	const double l = drive (a);
+	const double r = drive (b);
+	const double i = rectify (l);
+	const double j = rectify (r);
+	const double sum = i + j;
+	if (sum <= 0.) {
+		return 0.;
+	}
+	const double link = std::max (0., .42285065561118 - .089833114679821 * state);
+	const double u = rectify (l - link * j);
+	const double v = rectify (r - link * i);
+	double value = rectify (l - link * v) + rectify (r - link * u);
+	const double lo = std::min (i, j);
+	const double hi = std::max (i, j);
+	const double polarity = a * b < 0. ? -1. : 1.;
+	const double distance = std::abs (l - r);
+	const double share = lo / sum;
+	const double pair = share * (1. - share);
+	const double delta = 1. - 2. * share;
+	const double single = delta * delta * delta * delta;
+	const double near = 1. / (1. + 150. * distance);
+
+	/* At low currents, account for how much of the detector is driven
+	 * by the weaker channel. The correction diminishes at high levels. */
+	double weak = lo * (5.9860084396381 - share * 35.745328240323) / (1. + 1e5 * sum);
+	weak += (.34012403004862 * lo * share - .012373775380666 * sum * polarity) / (1. + 600. * sum);
+	const double knee = -20.763408579617 * single / (1. + 5e6 * sum)
+	                  + (-135.85561861733 * pair + 48.773213870046 * near - 1.2425891255875 * single) / (1. + 625000. * sum)
+	                  + (78.977089319884 * pair * pair - 2.1193988915501 * near) / (1. + 78125. * sum)
+	                  + .017688826436057 / (1. + 1220.703125 * sum)
+	                  + (.0037407875124458 + .0037127040873113 * polarity) / (1. + 152.587890625 * sum);
+
+	value += 2.0814313674248e-05 * hi * polarity;
+	value = value - .0087520347513629 * value * state * state + .0017867230442786 * value * fast;
+	value = value - .14385284227518 * lo / (1. + 1000. * hi) - .16111206298014 * lo / (1. + 10000. * hi);
+	value += .0055879497033883 * value / (1. + 9000. * value);
+	value -= .0011260676371227 * value * std::exp (-30. * distance);
+	value += weak;
+	value -= .0036943968161135 * value * std::abs (a + b);
+	return value + knee * sum;
+}
+
+void
+FeedbackCompressor::process (float* left, float* right, float* out_l, float* out_r, uint32_t frames)
+{
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+	for (uint32_t k = 0; k < frames; ++k) {
+		const double x = left[k];
+		const double y = right[k];
+		double state = _fast + _slow + .18836918640239 * _last - .088674157632208 * _current
+		             + .082955152051961 * _older + .009992080177209 * _third;
+		state = _feedback * std::max (-.15, std::min (2., state));
+		const double sc = std::exp (-1.0032560495607 * state);
+
+		/* AC coupling on both sides of the feedback gain. */
+		double u = x - _dc_l;
+		double v = y - _dc_r;
+		_dc_l += _hp_in * u;
+		_dc_r += _hp_in * v;
+		u *= sc;
+		v *= sc;
+		_low_l += _hp_out * (u - _low_l);
+		_low_r += _hp_out * (v - _low_r);
+		u -= .99731463224627 * _low_l - .0018415768174175 * _low_r;
+		v -= .99731463224627 * _low_r - .0018415768174175 * _low_l;
+		double a = (u - 1.0196489826551e-05 * (u - _previous_l) + .00047361888910543 * v) * _normalize;
+		double b = (v - 1.0196489826551e-05 * (v - _previous_r) + .00047361888910543 * u) * _normalize;
+		_previous_l = u;
+		_previous_r = v;
+		double excitation = 0.;
+		if (_response > 0. && std::max (std::abs (a), std::abs (b)) > .17) {
+			a = std::max (-8., std::min (8., a));
+			b = std::max (-8., std::min (8., b));
+			excitation = std::min (4., _response * charge (a, b, state, _fast));
+		}
+		_current = _scale * (excitation + (1. + _second) * _last + _second * _older) + _pole * _current;
+		_third = _older;
+		_older = _last;
+		_last = excitation;
+		_fast = std::max (0., std::min (12., _fast * _release + (1. - _share) * _current));
+		_slow = std::max (0., std::min (12., _slow * _sustain + _share * _current));
+		const double total = _fast + _slow;
+		const double red = total + .000528002650825 * total * total + .00013384303612625 * _fast
+		                 + 2.7821769052847e-06 * _fast * _fast - 4.6604593416981e-05 * _slow * _slow;
+		const double gain = _dry + _wet * std::exp (-std::min (_maximum, std::max (0., red)));
+		out_l[k] = static_cast<float> (_clip ? clip (x * gain) : x * gain);
+		out_r[k] = static_cast<float> (_clip ? clip (y * gain) : y * gain);
+	}
+}
+
 CubicWaveshaper::CubicWaveshaper (double knee, double density, uint32_t points, uint32_t factor, uint32_t delay)
 	: _knee (isfinite_local (knee) && knee > 0. ? knee : 0.)
 	, _density (isfinite_local (density) && density > 0. ? density : 1.)
