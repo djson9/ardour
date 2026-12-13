@@ -3555,6 +3555,7 @@ LuaBindings::common (lua_State* L)
 		.addFunction ("set_weight", &DSP::WindowedSum::set_weight)
 		.addFunction ("clear", &DSP::WindowedSum::clear)
 		.addFunction ("add", &DSP::WindowedSum::add)
+		.addFunction ("add_midpoint", &DSP::WindowedSum::add_midpoint)
 		.addFunction ("sample", &DSP::WindowedSum::sample)
 		.endClass ()
 

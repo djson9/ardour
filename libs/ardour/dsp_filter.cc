@@ -78,6 +78,31 @@ WindowedSum::add (DspShm& source, size_t from, size_t weight, size_t to, size_t 
 	return true;
 }
 
+bool
+WindowedSum::add_midpoint (DspShm& source, size_t from, size_t weight, size_t to, size_t count, double gain)
+{
+	if (!isfinite_local (gain) || from > source.size () || weight > _window.size () || to > _sum.size ()
+	    || count > _window.size () - weight || count > _sum.size () - to) {
+		return false;
+	}
+	if (count == 0) {
+		return true;
+	}
+	/* A half sample needs the next source position even on the last frame. */
+	if (count >= source.size () - from) {
+		return false;
+	}
+	const float* src = source.to_float (from);
+	if (!src) {
+		return false;
+	}
+	for (size_t i = 0; i < count; ++i) {
+		const double midpoint = .5 * (static_cast<double> (src[i]) + src[i + 1]);
+		_sum[to + i] += midpoint * gain * _window[weight + i];
+	}
+	return true;
+}
+
 void
 DspShm::reverse ()
 {

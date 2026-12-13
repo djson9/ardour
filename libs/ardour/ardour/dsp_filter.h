@@ -168,6 +168,8 @@ namespace ARDOUR { namespace DSP {
 		bool set_weight (size_t index, double value);
 		void clear ();
 		bool add (DspShm& source, size_t from, size_t weight, size_t to, size_t count);
+		/** Add consecutive half-sample positions, optionally compensating the response of the average. */
+		bool add_midpoint (DspShm& source, size_t from, size_t weight, size_t to, size_t count, double gain);
 
 		double sample (size_t index) const {
 			return index < _sum.size () ? _sum[index] : 0.;
