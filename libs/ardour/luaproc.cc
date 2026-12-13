@@ -1417,7 +1417,8 @@ LuaProc::find_presets ()
 ////////////////////////////////////////////////////////////////////////////////
 
 LuaPluginInfo::LuaPluginInfo (LuaScriptInfoPtr lsi) {
-	if (lsi->type != LuaScriptInfo::DSP) {
+	// Metadata extraction can fail before the DSP environment is available.
+	if (!lsi || lsi->type != LuaScriptInfo::DSP) {
 		throw failed_constructor ();
 	}
 
