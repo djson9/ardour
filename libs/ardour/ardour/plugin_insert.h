@@ -404,7 +404,8 @@ private:
 	uint16_t _source_preroll_limit;
 	uint32_t _bypass_port;
 	bool     _inverted_bypass_enable;
-	bool     _source_smooth_bypass;
+	bool     _source_smooth_bypass : 1;
+	bool     _source_silence_early_blocks : 1;
 	uint16_t _source_preroll_done;
 
 	typedef std::map<uint32_t, std::shared_ptr<ReadOnlyControl> >CtrlOutMap;

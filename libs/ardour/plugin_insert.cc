@@ -89,6 +89,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _bypass_port (UINT32_MAX)
 	, _inverted_bypass_enable (false)
 	, _source_smooth_bypass (false)
+	, _source_silence_early_blocks (false)
 	, _source_preroll_done (0)
 {
 	_stat_reset.store (0);
@@ -1609,6 +1610,20 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 		_timing_stats.start ();
 #endif
 		/* run as normal if we are active or moving from inactive to active */
+
+		/* The source host first delivers audio in the input block containing
+		 * the start of the arrangement. A lookahead effect upstream may
+		 * already have emitted a tail into earlier compensation blocks.
+		 * Keep the entire crossing block, including its negative-time prefix,
+		 * and run the insert on silence for earlier blocks to preserve its clock.
+		 */
+		if (_source_silence_early_blocks && speed == 1. && start_sample < 0 && end_sample <= 0 &&
+		    start_sample + nframes == end_sample && !_sidechain &&
+		    _configured_in.n_audio () == 2 && !_configured_in.n_midi () && bufs.count ().n_audio () >= 2 &&
+		    !_session.transport_rolling () && _session.transport_sample () == 0) {
+			bufs.get_audio (0).silence (nframes);
+			bufs.get_audio (1).silence (nframes);
+		}
 
 		/* A render can advance before the audible transport starts. Use its
 		 * supplied speed to evaluate automation at its supplied sample range.
@@ -3333,6 +3348,9 @@ PluginInsert::state () const
 	}
 	if (_source_input_time) {
 		node.set_property ("live-input-time", true);
+		if (_source_silence_early_blocks) {
+			node.set_property ("live-silence-early-blocks", true);
+		}
 		if (_source_preroll_limit) {
 			node.set_property ("live-silent-preroll-frames", static_cast<uint32_t> (_source_preroll_limit));
 			if (_source_limit_negative_preroll) {
@@ -3415,6 +3433,8 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	                        node.get_property ("live-kickstart-mix-clock", flag) && flag;
 	_source_prime_mix = _source_kickstart_mix && node.get_property ("live-prime-wet-mix", flag) && flag;
 	_source_input_time = node.get_property ("live-input-time", flag) && flag;
+	_source_silence_early_blocks = _source_input_time && type == ARDOUR::MacVST &&
+	                               node.get_property ("live-silence-early-blocks", flag) && flag;
 	_source_preroll_done = _source_preroll_limit = 0;
 	uint32_t preroll_frames;
 	if (_source_input_time && type == ARDOUR::AudioUnit &&
