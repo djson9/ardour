@@ -1070,6 +1070,141 @@ Biquad::run (float* data, const uint32_t n_samples)
 	}
 }
 
+CubicWaveshaper::CubicWaveshaper (double knee, double density, uint32_t points, uint32_t factor, uint32_t delay)
+	: _knee (isfinite_local (knee) && knee > 0. ? knee : 0.)
+	, _density (isfinite_local (density) && density > 0. ? density : 1.)
+	, _points (std::max (2u, std::min (points, 65536u)))
+	, _factor (std::max (1u, std::min (factor, 64u)))
+	, _delay (std::min (delay, 1048576u))
+{
+	reset ();
+}
+
+void
+CubicWaveshaper::reset ()
+{
+	std::fill (_delay.begin (), _delay.end (), 0.f);
+	_pos = 0;
+	set_levels (1., 1., 1., 1.);
+}
+
+bool
+CubicWaveshaper::set_point (uint32_t index, double level, double tangent)
+{
+	if (index >= _points.size () || !isfinite_local (level) || !isfinite_local (tangent)) {
+		return false;
+	}
+	_points[index] = { level, tangent };
+	return true;
+}
+
+void
+CubicWaveshaper::set_levels (double drive, double drive_step, double gain, double wet)
+{
+	_drive = drive;
+	_step  = drive_step;
+	_dry   = 1. - wet;
+	_wet   = gain * wet;
+}
+
+double
+CubicWaveshaper::lookup (double x) const
+{
+#ifdef __clang__
+#pragma float_control (precise, on)
+#pragma clang fp contract (off)
+#endif
+	const double a = std::abs (x);
+	if (a <= _knee) {
+		return x;
+	}
+	const double q = (a - _knee) * _density;
+	double v = _points.back ().level;
+	if (q >= 0. && q < _points.size () - 1) {
+		const size_t i = static_cast<size_t> (q);
+		const double t = q - i;
+		const double d = _points[i + 1].level - _points[i].level;
+		const double m = _points[i].tangent;
+		const double n = _points[i + 1].tangent;
+		v = _points[i].level + t * (m + t * ((3. * d - 2. * m - n) + t * (m + n - 2. * d)));
+	}
+	return x < 0. ? -v : v;
+}
+
+float
+CubicWaveshaper::delayed (float x)
+{
+	if (_delay.empty ()) {
+		return x;
+	}
+	const float y = _delay[_pos];
+	_delay[_pos] = x;
+	if (++_pos == _delay.size ()) {
+		_pos = 0;
+	}
+	return y;
+}
+
+bool
+CubicWaveshaper::expand (float* input, DspShm& buffer, uint32_t count)
+{
+	if (count > buffer.size () / _factor) {
+		return false;
+	}
+	float* dst = buffer.to_float (0);
+	for (uint32_t i = 0; i < count; ++i, dst += _factor) {
+		dst[0] = double (_factor) * input[i] * _drive;
+		std::fill (dst + 1, dst + _factor, 0.f);
+		_drive *= _step;
+	}
+	return true;
+}
+
+bool
+CubicWaveshaper::shape (DspShm& buffer, uint32_t count) const
+{
+	if (count > buffer.size () / _factor) {
+		return false;
+	}
+	float* data = buffer.to_float (0);
+	for (size_t i = 0; i < size_t (count) * _factor; ++i) {
+		data[i] = lookup (data[i]);
+	}
+	return true;
+}
+
+bool
+CubicWaveshaper::mix (float* input, float* output, DspShm& buffer, uint32_t count)
+{
+#ifdef __clang__
+#pragma float_control (precise, on)
+#pragma clang fp contract (off)
+#endif
+	if (count > buffer.size () / _factor) {
+		return false;
+	}
+	float const* src = buffer.to_float (0);
+	for (uint32_t i = 0; i < count; ++i, src += _factor) {
+		const double dry = delayed (input[i]);
+		output[i] = dry * _dry + _wet * src[0];
+	}
+	return true;
+}
+
+void
+CubicWaveshaper::direct (float* input, float* output, uint32_t count)
+{
+#ifdef __clang__
+#pragma float_control (precise, on)
+#pragma clang fp contract (off)
+#endif
+	for (uint32_t i = 0; i < count; ++i) {
+		const double dry = delayed (input[i]);
+		output[i] = dry * _dry + _wet * lookup (_drive * dry);
+		_drive *= _step;
+	}
+}
+
 void
 BiquadDouble::run (float* data, uint32_t n_samples)
 {

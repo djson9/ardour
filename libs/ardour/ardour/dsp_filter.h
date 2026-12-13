@@ -515,6 +515,43 @@ namespace ARDOUR { namespace DSP {
 		double _s1, _s2;
 	};
 
+	/** Odd-symmetric waveshaper with a linear region and a cubic Hermite
+	 * transition to a constant ceiling. Abscissas are uniformly spaced.
+	 * filter-in -> shape -> filter-out remains under the script's control.
+	 * All counts use the original sample rate, including in oversampled mode.
+	 */
+	class LIBARDOUR_API CubicWaveshaper {
+	public:
+		CubicWaveshaper (double knee, double points_per_unit, uint32_t points, uint32_t factor, uint32_t delay);
+		bool set_point (uint32_t index, double level, double tangent);
+		void set_levels (double drive, double drive_step, double gain, double wet);
+		void reset ();
+		bool expand (float* input, DspShm& buffer, uint32_t count);
+		bool shape (DspShm& buffer, uint32_t count) const;
+		bool mix (float* input, float* output, DspShm& buffer, uint32_t count);
+		void direct (float* input, float* output, uint32_t count);
+
+	private:
+		struct Point {
+			double level;
+			double tangent;
+		};
+
+		double lookup (double x) const;
+		float delayed (float x);
+
+		double             _knee;
+		double             _density;
+		std::vector<Point> _points;
+		uint32_t           _factor;
+		std::vector<float> _delay;
+		size_t             _pos;
+		double             _drive;
+		double             _step;
+		double             _wet;
+		double             _dry;
+	};
+
 	class LIBARDOUR_API SpectrumAnalyzer {
 	public:
 		virtual ~SpectrumAnalyzer () {}
