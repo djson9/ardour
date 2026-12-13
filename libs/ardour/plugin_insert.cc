@@ -77,6 +77,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _source_ramp_automation (false)
 	, _source_gain_automation (false)
 	, _source_normalized_ramp (false)
+	, _source_prime_mix (false)
 	, _source_automation_port (-1)
 	, _latency_changed (false)
 	, _source_preroll_limit (0)
@@ -924,6 +925,10 @@ PluginInsert::deliver_source_automation (AutomationControl& control, Evoral::Con
 	}
 
 	const samplepos_t boundary = send_queue ? start : end;
+	if (_source_prime_mix && !send_queue && boundary <= 0) {
+		control.set_value_unchecked (1.);
+		return true;
+	}
 	const samplecnt_t minimum_interval = 200;
 	const double ticks = Temporal::superclock_ticks_per_second () / (double) _session.sample_rate ();
 	auto left = list.begin ();
@@ -1562,7 +1567,21 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 			automate_and_run (bufs, start_sample, end_sample, speed, nframes);
 		} else {
 			PBD::Mutex::Lock lm (control_lock(), PBD::Mutex::TryLock);
-			connect_and_run (bufs, start_sample, end_sample, speed, nframes, 0, lm.locked());
+			bool automate = lm.locked ();
+			/* Keep the stored fully wet program while the engine is
+			 * stopped at zero. Rolling playback follows the original lane. */
+			if (_source_prime_mix && automate && start_sample <= 0 && end_sample == start_sample &&
+			    _session.sample_rate () == 48000 && bufs.count ().n_audio () >= 2) {
+				pframes_t sample;
+				if (bufs.get_audio (0).check_silence (nframes, sample) &&
+				    bufs.get_audio (1).check_silence (nframes, sample)) {
+					if (AutomationControl* control = single_source_control (11)) {
+						control->set_value_unchecked (1.);
+						automate = false;
+					}
+				}
+			}
+			connect_and_run (bufs, start_sample, end_sample, speed, nframes, 0, automate);
 		}
 #if defined MIXBUS && defined NDEBUG
 		if (!is_channelstrip ()) {
@@ -3088,6 +3107,9 @@ PluginInsert::state () const
 	node.set_property("count", (uint32_t)_plugins.size());
 	if (_source_kickstart_mix) {
 		node.set_property ("live-kickstart-mix-clock", true);
+		if (_source_prime_mix) {
+			node.set_property ("live-prime-wet-mix", true);
+		}
 	}
 	if (_source_input_time) {
 		node.set_property ("live-input-time", true);
@@ -3158,6 +3180,7 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	bool flag = false;
 	_source_kickstart_mix = type == ARDOUR::MacVST && unique_id == "1129204530" &&
 	                        node.get_property ("live-kickstart-mix-clock", flag) && flag;
+	_source_prime_mix = _source_kickstart_mix && node.get_property ("live-prime-wet-mix", flag) && flag;
 	_source_input_time = node.get_property ("live-input-time", flag) && flag;
 	_source_preroll_done = _source_preroll_limit = 0;
 	uint32_t preroll_frames;
