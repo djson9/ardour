@@ -247,6 +247,9 @@ namespace ARDOUR { namespace DSP {
 		void set_mid_gain (float gain);
 		/** Keep the section feedback in double without resetting delay lines. */
 		void set_double_precision (bool enabled);
+		/** Alternative to split() for a full-band detector. The separate
+		 * output buffer holds 2 * count floats, in chronological order. */
+		void upsample (float* input, float* output, uint32_t count);
 		void split (float* input, float* low, float* mid, float* high, uint32_t count);
 		void downsample (float* input, float* output, uint32_t count);
 
@@ -372,6 +375,9 @@ namespace ARDOUR { namespace DSP {
 		/** Select a stepped control law and binary32 detector. Zero
 		 * steps restores continuous gain and the original arithmetic. */
 		void set_gain_grid (uint32_t steps_per_octave, double octave_db);
+		/** Apply both thresholds and the soft knees in octave units. This
+		 * requires a gain grid and both polynomial coefficient sets. */
+		void set_octave_processing (bool enabled) { _octave_processing = enabled; }
 		void run (float* left, float* right, float* out_left, float* out_right, uint32_t count);
 
 	private:
@@ -384,6 +390,8 @@ namespace ARDOUR { namespace DSP {
 		uint32_t _steps = 0;
 		float _input_trim = 1.f, _output_trim = 1.f;
 		bool _custom_log = false, _custom_exp = false;
+		bool _octave_processing = false;
+		void run_octaves (float*, float*, float*, float*, uint32_t);
 		double knee (double excess) const;
 		double level (double power) const;
 		double gain (double db) const;

@@ -23,6 +23,9 @@
 #include <cstring>
 #include <limits>
 #include <stdlib.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #if defined(__SSE2__)
 #include <xmmintrin.h>
 #endif
@@ -205,6 +208,16 @@ ThreeBandCrossover::Section::process (float x)
 	y2 = y1;
 	y1 = y;
 	return static_cast<float> (y);
+}
+
+void
+ThreeBandCrossover::upsample (float* input, float* output, uint32_t count)
+{
+	CrossoverDenormals guard;
+	for (uint32_t i = 0; i < count; ++i) {
+		*output++ = _up.process (input[i], 0);
+		*output++ = _up.process (input[i], 1);
+	}
 }
 
 void
@@ -661,10 +674,137 @@ LinkedDynamics::gain (double db) const
 	return std::ldexp (f, static_cast<int> (k));
 }
 
+// Reassociation across the log, knee and exponent calculations can select
+// the neighboring gain tick. Keep this restriction local to the new path.
+#if defined(__clang__) || defined(_MSC_VER)
+#pragma float_control (precise, on, push)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize ("no-fast-math", "fp-contract=off")
+#endif
+
+namespace {
+
+/* These rounding boundaries matter when a gain is almost halfway between
+ * two grid points. The normal Ardour build permits FP contraction. */
+inline float
+band_product (float a, float b)
+{
+	const volatile float result = a * b;
+	return result;
+}
+
+inline float
+band_cubic (float x, const double* c)
+{
+	const float square = x * x;
+	const volatile float first = static_cast<float> (c[0]) + band_product (c[1], x);
+	const volatile float second = first + band_product (c[2], square);
+	return second + band_product (c[3], square * x);
+}
+
+inline float
+band_rms (float power)
+{
+	// One refinement each for inverse square root and reciprocal. The
+	// square of the first estimate rounds before the refinement step.
+	// Keep the detector active through quiet tails below -150 dB. A
+	// positive floor bounds the inverse square root during digital silence.
+	const float a = std::max (1.e-20f, power);
+#if defined(__aarch64__)
+	const float32x2_t x = vdup_n_f32 (a);
+	float32x2_t r = vrsqrte_f32 (x);
+	r = vmul_f32 (r, vrsqrts_f32 (x, vmul_f32 (r, r)));
+	const float32x2_t q = vrecpe_f32 (r);
+	return vget_lane_f32 (vmul_f32 (q, vrecps_f32 (r, q)), 0);
+#else
+	// Reproduce the estimate bins for other CPUs. Normalize to [1/4, 1)
+	// so the exponent is even, then use the midpoint of each input bin.
+	int e;
+	double m = std::frexp (a, &e);
+	if (e % 2) {
+		m *= .5;
+		++e;
+	}
+	const double bins = m < .5 ? 512. : 256.;
+	const double midpoint = (std::floor (m * bins) + .5) / bins;
+	float r = std::ldexp (static_cast<float> (std::round (256. / std::sqrt (midpoint))), -8 - e / 2);
+	r = band_product (r, .5f * std::fma (-a, band_product (r, r), 3.f));
+	m = std::frexp (r, &e);
+	const double center = (std::floor (m * 512.) + .5) / 512.;
+	const float q = std::ldexp (static_cast<float> (std::round (256. / center)), -8 - e);
+	return band_product (q, std::fma (-r, q, 2.f));
+#endif
+}
+
+struct OctaveKnee {
+	OctaveKnee (float threshold, float width)
+		: center (threshold)
+		, start (threshold - .5f * width)
+		, half (.5f * width)
+		, scale (width > 0.f ? .5f / width : 0.f)
+	{
+	}
+
+	float operator() (float level) const
+	{
+		const float excess = level - center;
+		if (excess >= half) {
+			return excess;
+		}
+		const float distance = std::max (0.f, level - start);
+		return band_product (distance * distance, scale);
+	}
+
+	const float center, start, half, scale;
+};
+}
+
+void
+LinkedDynamics::run_octaves (float* left, float* right, float* out_left, float* out_right, uint32_t count)
+{
+	const float attack = _attack, release = _release;
+	const float units = 1.f / static_cast<float> (_octave_db);
+	const float width = band_product (_width, units);
+	// Mirror the below-threshold curve. Compute both start positions
+	// before subtracting the measured level, including in the overlap.
+	const OctaveKnee above (band_product (_above, units), width);
+	const OctaveKnee below (band_product (-_below, units), width);
+	const float high = band_product (_above_slope, _amount);
+	const float low  = band_product (_below_slope, _amount);
+	const float steps = _steps;
+	for (uint32_t i = 0; i < count; ++i) {
+		const float l = band_product (left[i], _input_trim);
+		const float r = band_product (right[i], _input_trim);
+		const float power = .5f * (band_product (l, l) + band_product (r, r));
+		const float retain = power > _power ? attack : release;
+		_power = std::fma (retain, _power, band_product (1.f - retain, power));
+		int exponent;
+		const float x = std::frexp (band_rms (_power), &exponent) * 2.f - 1.f;
+		const volatile float level = (exponent - 1) + band_cubic (x, _log2);
+		const float change = band_product (high, above (level)) + band_product (low, below (-level));
+		const float gain = std::nearbyint (std::max (-100.f, std::min (100.f, change)) * steps) / steps;
+		const float octave = std::floor (gain);
+		const float scale = std::ldexp (band_cubic (gain - octave, _exp2), static_cast<int> (octave));
+		out_left[i]  += band_product (band_product (l, scale), _output_trim);
+		out_right[i] += band_product (band_product (r, scale), _output_trim);
+	}
+}
+
+#if defined(__clang__) || defined(_MSC_VER)
+#pragma float_control (pop)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
 void
 LinkedDynamics::run (float* left, float* right, float* out_left, float* out_right, uint32_t count)
 {
 	CrossoverDenormals guard;
+	if (_octave_processing && _steps && _custom_log && _custom_exp) {
+		run_octaves (left, right, out_left, out_right, count);
+		return;
+	}
 	if (_steps) {
 		// The measured control path rounds both time constants before
 		// computing their complements. Keep trims outside dynamic gain.
