@@ -33,6 +33,9 @@ class LIBARDOUR_API AudioPort : public Port
 public:
 	~AudioPort ();
 
+	XMLNode& get_state () const;
+	int set_state (const XMLNode&, int);
+
 	DataType type () const {
 		return DataType::AUDIO;
 	}
@@ -66,6 +69,8 @@ private:
 	ArdourZita::VMResampler _src;
 	Sample*                 _data;
 	bool                    _buf_valid;
+	bool                    _double_precision_mix;
+	bool mix_internal (pframes_t);
 };
 
 } // namespace ARDOUR

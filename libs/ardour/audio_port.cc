@@ -28,6 +28,7 @@
 #include "ardour/audio_port.h"
 #include "ardour/data_type.h"
 #include "ardour/port_engine.h"
+#include "ardour/port_engine_shared.h"
 #include "ardour/rc_configuration.h"
 
 using namespace ARDOUR;
@@ -40,6 +41,7 @@ AudioPort::AudioPort (const std::string& name, PortFlags flags)
 	: Port (name, DataType::AUDIO, flags)
 	, _buffer (new AudioBuffer (0))
 	, _data (0)
+	, _double_precision_mix (false)
 {
 	assert (name.find_first_of (':') == string::npos);
 	_src.setup (resampler_quality ());
@@ -156,6 +158,67 @@ AudioPort::reinit (bool with_ratio)
 	_src.reset ();
 }
 
+XMLNode&
+AudioPort::get_state () const
+{
+	XMLNode& state = Port::get_state ();
+	if (_double_precision_mix) {
+		state.set_property ("double-precision-mix", true);
+	}
+	return state;
+}
+
+int
+AudioPort::set_state (const XMLNode& state, int version)
+{
+	bool enabled = false;
+	_double_precision_mix = receives_input () && state.get_property ("double-precision-mix", enabled) && enabled;
+	return Port::set_state (state, version);
+}
+
+/* Shared backends expose their internal output buffers. Sum those inputs
+ * in double precision and round once per sample. Other backends, external
+ * connections and ordinary ports keep the backend's usual mix.
+ * The port's resampling buffer is unused for internal connections.
+ */
+bool
+AudioPort::mix_internal (pframes_t nframes)
+{
+	if (!_data || nframes > _cycle_nframes || externally_connected () || (flags () & TransportSyncPort)) {
+		return false;
+	}
+	BackendPort* const port = dynamic_cast<BackendPort*> (_port_handle.get ());
+	if (!port || port->get_connections ().size () < 3) {
+		return false;
+	}
+
+	auto const& inputs = port->get_connections ();
+	for (auto const& source : inputs) {
+		if (!source->is_output () || source->is_physical () || source->type () != DataType::AUDIO) {
+			return false;
+		}
+	}
+
+	const pframes_t chunk = 256;
+	for (pframes_t offset = 0; offset < nframes; offset += chunk) {
+		pframes_t const count = std::min (chunk, nframes - offset);
+		double sum[chunk] = {};
+		for (auto const& source : inputs) {
+			Sample const* const data = static_cast<Sample const*> (source->get_buffer (nframes));
+			if (!data) {
+				return false;
+			}
+			for (pframes_t i = 0; i < count; ++i) {
+				sum[i] += data[offset + i];
+			}
+		}
+		for (pframes_t i = 0; i < count; ++i) {
+			_data[offset + i] = sum[i];
+		}
+	}
+	return true;
+}
+
 AudioBuffer&
 AudioPort::get_audio_buffer (pframes_t nframes)
 {
@@ -164,7 +227,9 @@ AudioPort::get_audio_buffer (pframes_t nframes)
 
 	Sample* addr;
 
-	if (!externally_connected () || (0 != (flags() & TransportSyncPort))) {
+	if (_double_precision_mix && mix_internal (nframes)) {
+		addr = _data;
+	} else if (!externally_connected () || (0 != (flags() & TransportSyncPort))) {
 		addr = (Sample *) port_engine.get_buffer (_port_handle, nframes);
 	} else {
 		/* _data was read and resampled as necessary in ::cycle_start */
