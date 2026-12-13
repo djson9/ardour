@@ -96,7 +96,8 @@ ThreeBandCrossover::reset ()
 	_down = HalfBand {};
 	_odd  = 0;
 	for (Section& s : _filter) {
-		s.x1 = s.x2 = s.y1 = s.y2 = 0;
+		s.x1 = s.x2 = 0.f;
+		s.y1 = s.y2 = 0.;
 	}
 }
 
@@ -147,6 +148,14 @@ ThreeBandCrossover::set_crossover (bool upper, double hz, double sample_rate)
 }
 
 void
+ThreeBandCrossover::set_double_precision (bool enabled)
+{
+	for (Section& s : _filter) {
+		s.precise = enabled;
+	}
+}
+
+void
 ThreeBandCrossover::set_mid_gain (float gain)
 {
 	if (isfinite_local (gain)) {
@@ -176,17 +185,25 @@ ThreeBandCrossover::HalfBand::process (float input, uint32_t phase)
 inline float
 ThreeBandCrossover::Section::process (float x)
 {
-	/* Direct form I. Specify the operation order so rounding at the
-	 * feedback terms is consistent across compiler settings. */
-	float y = std::fma (b0, x, b1 * x1);
-	y = std::fma (b2, x2, y);
-	y = std::fma (-a1, y1, y);
-	y = std::fma (-a2, y2, y);
+	double y;
+	if (precise) {
+		/* Keep the same transfer function but reduce the impact of
+		 * roundoff at low crossover frequencies. The input and output
+		 * of each section still use the host's native sample type. */
+		y = static_cast<double> (b0) * x + static_cast<double> (b1) * x1
+		    + static_cast<double> (b2) * x2 - a1 * y1 - a2 * y2;
+	} else {
+		/* Preserve single-precision rounding at every feedback term. */
+		float f = std::fma (b0, x, b1 * x1);
+		f = std::fma (b2, x2, f);
+		f = std::fma (-a1, static_cast<float> (y1), f);
+		y = std::fma (-a2, static_cast<float> (y2), f);
+	}
 	x2 = x1;
 	x1 = x;
 	y2 = y1;
 	y1 = y;
-	return y;
+	return static_cast<float> (y);
 }
 
 void

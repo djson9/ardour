@@ -222,13 +222,17 @@ namespace ARDOUR { namespace DSP {
 		void reset ();
 		bool set_crossover (bool upper, double hz, double sample_rate);
 		void set_mid_gain (float gain);
+		/** Keep the section feedback in double without resetting delay lines. */
+		void set_double_precision (bool enabled);
 		void split (float* input, float* low, float* mid, float* high, uint32_t count);
 		void downsample (float* input, float* output, uint32_t count);
 
 	private:
 		struct Section {
-			float x1, x2, y1, y2;
+			double y1, y2;
+			float x1, x2;
 			float b0, b1, b2, a1, a2;
+			bool precise = false;
 			float process (float input);
 		};
 		struct HalfBand {
