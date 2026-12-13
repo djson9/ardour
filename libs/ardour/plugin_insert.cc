@@ -90,6 +90,7 @@ PluginInsert::PluginInsert (Session& s, Temporal::TimeDomainProvider const & tdp
 	, _inverted_bypass_enable (false)
 	, _source_smooth_bypass (false)
 	, _source_silence_early_blocks (false)
+	, _source_block_bypass (false)
 	, _source_preroll_done (0)
 {
 	_stat_reset.store (0);
@@ -1733,6 +1734,13 @@ PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, sa
 	 * a seek. Repeated points do not restart a transition. A full-scale
 	 * value on a bypass port means the processor is off. */
 	const samplecnt_t fade = 48; // one millisecond at 48 kHz
+	const samplecnt_t block = 1024;
+	/* Reconstruct the step accumulator only when the callback crosses
+	 * a transition. Indexing the ramp by elapsed time also covers seeks
+	 * and events split across callbacks. Keep binary32 boundaries even
+	 * when the host is compiled with floating point reassociation. */
+	float block_ramp[fade];
+	bool ramp_ready = false;
 	auto process = [&] (bool output) {
 		auto event = list.begin ();
 		double target = (*event)->value < .5 ? 1. : 0.;
@@ -1741,6 +1749,20 @@ PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, sa
 		auto level = [&] (samplepos_t when) {
 			if (initial == target || when - change >= fade) {
 				return target;
+			}
+			if (_source_block_bypass) {
+				if (!ramp_ready) {
+					volatile float u = 0.f;
+					for (samplecnt_t k = 0; k < fade; ++k) {
+						const float phase = u;
+						const volatile float square = phase * phase;
+						const volatile float triple = 3.f * square;
+						block_ramp[k] = std::fma (-2.f * phase, square, triple);
+						u = phase + (1.f / fade);
+					}
+					ramp_ready = true;
+				}
+				return std::fma (target - initial, static_cast<double> (block_ramp[when - change]), initial);
 			}
 			if (_source_smooth_bypass) {
 				/* The source uses a float step and a cubic ramp. Keep the
@@ -1782,8 +1804,16 @@ PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, sa
 							}
 							enable_at = upcoming == list.end () ? first + nframes + latency : (*upcoming)->when.samples ();
 						}
-						if (enable_at <= t + latency) {
-							continue;
+						if (upcoming != list.end ()) {
+							samplepos_t wake = enable_at - latency;
+							if (_source_block_bypass) {
+								/* Feed the entire source block that first
+								 * overlaps the filter's warm-up interval. */
+								wake -= (wake % block + block) % block;
+							}
+							if (t >= wake) {
+								continue;
+							}
 						}
 					}
 					bufs.get_audio (0).data ()[i] = bufs.get_audio (1).data ()[i] = 0.f;
@@ -1794,6 +1824,10 @@ PluginInsert::run_source_bypass (AutomationControl& control, BufferSet& bufs, sa
 					const Sample source = dry.get_audio (ch).data ()[i];
 					if (wet == 0.) {
 						value = source;
+					} else if (_source_block_bypass) {
+						const float amount = static_cast<float> (wet);
+						const volatile float wet_part = value * amount;
+						value = std::fma (source, 1.f - amount, wet_part);
 					} else if (_source_smooth_bypass) {
 						const float amount = static_cast<float> (wet);
 						const float dry_part = source * (1.f - amount);
@@ -3371,6 +3405,9 @@ PluginInsert::state () const
 		}
 		if (_source_smooth_bypass) {
 			node.set_property ("live-smooth-bypass", true);
+			if (_source_block_bypass) {
+				node.set_property ("live-block-bypass", true);
+			}
 		}
 		if (_source_normalized_ramp) {
 			node.set_property ("live-normalized-ramp", true);
@@ -3457,6 +3494,7 @@ PluginInsert::set_state(const XMLNode& node, int version)
 	                           node.get_property ("live-bypass-automation-port", source_port);
 	_source_smooth_bypass = source_bypass && source_port >= 0 && source_port <= INT16_MAX &&
 	                        node.get_property ("live-smooth-bypass", flag) && flag;
+	_source_block_bypass = _source_smooth_bypass && node.get_property ("live-block-bypass", flag) && flag;
 	_source_normalized_ramp = source_vst && node.get_property ("live-normalized-ramp", flag) && flag;
 	_source_curve_subframes = _source_normalized_ramp && node.get_property ("live-curve-subframes", flag) && flag;
 	_source_ramp_automation = false;
