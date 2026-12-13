@@ -556,6 +556,140 @@ ButterworthBands::next (DspShm& output, double upper)
 	return true;
 }
 
+SpectralPhase::SpectralPhase (size_t source_offset, size_t available, size_t length, size_t release)
+	: _offset (source_offset)
+	, _available (available)
+	, _length (length)
+	, _release (release)
+{
+	/* The asymmetric exponential gives a smooth, almost constant
+	 * signal some phase sensitivity away from DC. Cancel it in the
+	 * synthesis window. Four overlapping squared Hann windows add
+	 * up to 3/2 at every sample. */
+	for (int i = 0; i < Width; ++i) {
+		const double w = .5 - .5 * std::cos (2. * M_PI * (i + .5) / Width);
+		_analysis[i] = std::exp (4. * (.5 - (i + .5) / Width));
+		_window[i] = w * w / (1.5 * _analysis[i]);
+	}
+	for (int i = 0; i < Width / 2; ++i) {
+		_cos[i] = std::cos (2. * M_PI * i / Width);
+		_sin[i] = std::sin (2. * M_PI * i / Width);
+	}
+}
+
+void
+SpectralPhase::transform (double* real, double* imag, bool inverse) const
+{
+	/* Fixed-size double transform. No allocation or FFT planning on
+	 * the audio thread. The inverse scaling is in the synthesis pass. */
+	for (int i = 1, j = 0; i < Width; ++i) {
+		int bit = Width >> 1;
+		while (j & bit) {
+			j ^= bit;
+			bit >>= 1;
+		}
+		j ^= bit;
+		if (i < j) {
+			std::swap (real[i], real[j]);
+			std::swap (imag[i], imag[j]);
+		}
+	}
+	for (int span = 2; span <= Width; span *= 2) {
+		const int step = Width / span;
+		for (int base = 0; base < Width; base += span) {
+			for (int j = 0; j < span / 2; ++j) {
+				const int a = base + j;
+				const int b = a + span / 2;
+				const double co = _cos[j * step];
+				const double si = inverse ? _sin[j * step] : -_sin[j * step];
+				const double re = co * real[b] - si * imag[b];
+				const double im = co * imag[b] + si * real[b];
+				real[b] = real[a] - re;
+				imag[b] = imag[a] - im;
+				real[a] += re;
+				imag[a] += im;
+			}
+		}
+	}
+}
+
+bool
+SpectralPhase::apply (DspShm& source, DspShm& angles, DspShm& audio, size_t at, size_t count, double amount) const
+{
+	if (!_available || !_length || _length > (1u << 24) || _offset > source.size () ||
+	    _available > source.size () - _offset || at > _length || count > _length - at ||
+	    count > audio.size () || &audio == &source || &audio == &angles ||
+	    angles.size () != ((_length + Hop - 1) / Hop + 3) * Bands ||
+	    !isfinite_local (amount) || amount < 0. || amount > 1.) {
+		return false;
+	}
+	if (!count || !amount) {
+		return true;
+	}
+	const float* input = source.to_float (_offset);
+	const float* phase = angles.to_float (0);
+	float* out = audio.to_float (0);
+	if (!input || !phase || !out) {
+		return false;
+	}
+	const size_t begin = at / Hop;
+	const size_t end = (at + count - 1) / Hop + 4;
+	for (size_t i = begin * Bands; i < end * Bands; ++i) {
+		if (!isfinite_local (phase[i]) || std::abs (phase[i]) > M_PI) {
+			return false;
+		}
+	}
+	double real[Width], imag[Width], sum[1024];
+	for (size_t done = 0; done < count; done += 1024) {
+		const size_t n = std::min<size_t> (1024, count - done);
+		const int start = static_cast<int> (at + done);
+		const int stop = start + static_cast<int> (n);
+		std::fill_n (sum, n, 0.);
+		for (int g = start / Hop - 3; g <= (stop - 1) / Hop; ++g) {
+			const int origin = g * Hop;
+			for (int i = 0; i < Width; ++i) {
+				const size_t frame = static_cast<size_t> (origin + i);
+				float sample = 0.f;
+				if (frame < _length) {
+					if (frame < _available) {
+						sample = input[frame];
+					} else if (frame - _available < _release) {
+						sample = static_cast<float> (input[_available - 1] * (1. - (frame - _available) / (double)_release));
+					}
+				}
+				real[i] = sample * _analysis[i];
+				imag[i] = 0.;
+			}
+			transform (real, imag, false);
+			/* Apply the difference between the rotated spectrum and
+			 * the unmodified one to the original input. Leave DC and
+			 * Nyquist alone. A zero rotation is bit-transparent. */
+			real[0] = imag[0] = real[Width / 2] = imag[Width / 2] = 0.;
+			const float* row = phase + (g + 3) * Bands;
+			for (int k = 1; k <= Bands; ++k) {
+				const double a = amount * row[k - 1];
+				const double half_sin = std::sin (.5 * a);
+				const double co = -2. * half_sin * half_sin;
+				const double si = std::sin (a);
+				const double re = real[k] * co - imag[k] * si;
+				const double im = real[k] * si + imag[k] * co;
+				real[Width - k] = real[k] = re;
+				imag[k] = im;
+				imag[Width - k] = -im;
+			}
+			transform (real, imag, true);
+			const int last = std::min<int> (Width, stop - origin);
+			for (int i = std::max (0, start - origin); i < last; ++i) {
+				sum[origin+i-start] += _window[i] * real[i];
+			}
+		}
+		for (size_t i = 0; i < n; ++i) {
+			out[done+i] = static_cast<float> (out[done+i] + sum[i] / Width);
+		}
+	}
+	return true;
+}
+
 bool
 WindowedSum::set_weight (size_t index, double value)
 {

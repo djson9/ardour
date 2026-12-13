@@ -294,6 +294,7 @@ CLASSKEYS(ARDOUR::DSP::StateVariable);
 CLASSKEYS(ARDOUR::DSP::DspShm);
 CLASSKEYS(ARDOUR::DSP::WindowedSum);
 CLASSKEYS(ARDOUR::DSP::ButterworthBands);
+CLASSKEYS(ARDOUR::DSP::SpectralPhase);
 CLASSKEYS(ARDOUR::DataType);
 CLASSKEYS(ARDOUR::FluidSynth);
 CLASSKEYS(ARDOUR::InternalSend);
@@ -3621,6 +3622,11 @@ LuaBindings::common (lua_State* L)
 		.addConstructor<void (*) (size_t, double, uint32_t)> ()
 		.addFunction ("load", &DSP::ButterworthBands::load)
 		.addFunction ("next", &DSP::ButterworthBands::next)
+		.endClass ()
+
+		.beginClass <DSP::SpectralPhase> ("SpectralPhase")
+		.addConstructor<void (*) (size_t, size_t, size_t, size_t)> ()
+		.addFunction ("apply", &DSP::SpectralPhase::apply)
 		.endClass ()
 
 		.beginClass <DSP::WindowedSum> ("WindowedSum")

@@ -183,6 +183,29 @@ namespace ARDOUR { namespace DSP {
 		double              _lower = -1.;
 	};
 
+	/** Local phase rotation of a straight source clip at unity speed.
+	 * Angles are in radians, ordered by frame then positive frequency.
+	 * Read the analysis windows from the original audio at absolute
+	 * clip positions, so a seek does not depend on prior callbacks.
+	 */
+	class SpectralPhase {
+	public:
+		SpectralPhase (size_t source_offset, size_t available, size_t length, size_t release);
+		bool apply (DspShm& source, DspShm& angles, DspShm& audio, size_t at, size_t count, double amount) const;
+
+	private:
+		enum { Width = 128, Hop = Width / 4, Bands = Width / 2 - 1 };
+		void transform (double* real, double* imag, bool inverse) const;
+		size_t _offset;
+		size_t _available;
+		size_t _length;
+		size_t _release;
+		double _analysis[Width];
+		double _window[Width];
+		double _cos[Width / 2];
+		double _sin[Width / 2];
+	};
+
 	/** Overlap-add into a fixed-size double buffer. The window and
 	 * accumulation buffers are allocated at construction. All offsets
 	 * are zero based. No per-span array views are allocated in Lua.
