@@ -44,6 +44,7 @@
 
 #include "ardour/ardour.h"
 #include "ardour/audio_unit.h"
+#include "ardour/silence_cycle.h"
 #include "ardour/audioengine.h"
 #include "ardour/audio_buffer.h"
 #include "ardour/auv2_scan.h"
@@ -829,6 +830,7 @@ AUPlugin::activate ()
 			error << string_compose (_("AUPlugin: %1 cannot initialize plugin (err = %2)"), name(), err) << endmsg;
 		} else {
 			samples_processed = 0;
+			_silence_cycle_advance = 0;
 			initialized = true;
 		}
 	}
@@ -845,6 +847,7 @@ AUPlugin::deactivate ()
 void
 AUPlugin::flush ()
 {
+	_silence_cycle_advance = 0;
 	DEBUG_TRACE (DEBUG::AudioUnitConfig, "call Reset in flush()\n");
 	unit->GlobalReset ();
 }
@@ -1441,6 +1444,62 @@ AUPlugin::render_callback(AudioUnitRenderActionFlags*,
 	return noErr;
 }
 
+bool
+AUPlugin::input_is_silent_stereo (BufferSet& bufs, ChanMapping const& mapping) const
+{
+	/* Called only with a full 1024-frame buffer and no offset. Check
+	 * sample values even when the buffer carries a silent flag. */
+	for (uint32_t ch = 0; ch < 2; ++ch) {
+		bool valid = false;
+		uint32_t idx = mapping.get (DataType::AUDIO, ch, &valid);
+		if (!valid || idx != ch) {
+			return false;
+		}
+		Sample const* data = bufs.get_audio (ch).data ();
+		for (pframes_t i = 0; i < 1024; ++i) {
+			if (data[i] != 0.f) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool
+AUPlugin::advance_silence_cycle (BufferSet& bufs)
+{
+	const bool offline = _session.exporting () && !_session.realtime_export () && _session.engine ().freewheeling ();
+	/* Keep the real-time path bounded to a partial period. During a
+	 * non-real-time export, additionally let the feedback tail settle
+	 * for 512 blocks. These samples never enter the session graph. */
+	uint32_t frames_left = (_silence_cycle_advance % 512) + (offline ? 512 * 1024 : 0);
+	_silence_cycle_advance = UINT16_MAX;
+	while (frames_left > 0) {
+		const UInt32 extra = std::min<uint32_t> (frames_left, 1024);
+		frames_left -= extra;
+		buffers->mNumberBuffers = 2;
+		for (uint32_t ch = 0; ch < 2; ++ch) {
+			buffers->mBuffers[ch].mNumberChannels = 1;
+			buffers->mBuffers[ch].mDataByteSize = 0;
+			buffers->mBuffers[ch].mData = 0;
+		}
+		AudioUnitRenderActionFlags flags = 0;
+		AudioTimeStamp ts = {};
+		ts.mSampleTime = samples_processed;
+		ts.mFlags = kAudioTimeStampSampleTimeValid;
+		OSErr code = unit->Render (&flags, &ts, 0, extra, buffers);
+		for (uint32_t ch = 0; ch < 2; ++ch) {
+			memset (bufs.get_audio (ch).data (), 0, extra * sizeof (Sample));
+		}
+		cb_offsets[0] = 0;
+		if (code != noErr) {
+			return false;
+		}
+		samples_processed += extra;
+	}
+	return true;
+}
+
 int
 AUPlugin::connect_and_run (BufferSet& bufs,
 		samplepos_t start, samplepos_t end, double speed,
@@ -1494,6 +1553,27 @@ AUPlugin::connect_and_run (BufferSet& bufs,
 	input_offset = offset;
 	for (size_t i = 0; i < input_elements; ++i) {
 		cb_offsets[i] = 0;
+	}
+
+	/* Opt-in synchronization of a quiet periodic residual. Use only an
+	 * uninterrupted silent pre-roll on a stereo insert. The extra samples
+	 * go to the effect alone. Never move a source, event or route clock. */
+	const bool observe_cycle = _silence_cycle_peak < 512 && _silence_cycle_advance != UINT16_MAX &&
+	                            nframes == 1024 && offset == 0 && _session.sample_rate () == 48000 &&
+	                            speed >= 0 && start <= 0 && end <= 0 && !_session.transport_rolling () &&
+	                            _session.transport_sample () == 0 && inplace && !requires_fixed_size_buffers () &&
+	                            input_channels == 2 && output_channels == 2 && input_maxbuf == 2 &&
+	                            configured_input_busses == 1 && configured_output_busses == 1 &&
+	                            !_has_midi_input && !_has_midi_output;
+	const bool quiet_input = observe_cycle && input_is_silent_stereo (bufs, in_map);
+	if (quiet_input && _silence_cycle_advance > 0) {
+		if (!advance_silence_cycle (bufs)) {
+			input_maxbuf = 0;
+			return -1;
+		}
+	} else if (!quiet_input && _silence_cycle_advance > 0 && _silence_cycle_advance != UINT16_MAX) {
+		/* A suspended or interrupted pre-roll needs a fresh observation. */
+		_silence_cycle_advance = 0;
 	}
 
 	ChanCount bufs_count (DataType::AUDIO, 1);
@@ -1610,6 +1690,14 @@ AUPlugin::connect_and_run (BufferSet& bufs,
 		uint32_t idx = out_map.get (DataType::AUDIO, i, &valid);
 		if (!valid) continue;
 		memset (bufs.get_audio (idx).data (offset), 0, nframes * sizeof (Sample));
+	}
+
+	if (ok && quiet_input && _silence_cycle_advance == 0 && samples_processed >= 16384) {
+		const int observed = SilenceCycle::peak (bufs.get_audio (0).data (), bufs.get_audio (1).data (), nframes);
+		if (observed >= 0) {
+			const uint32_t shift = SilenceCycle::advance (observed, _silence_cycle_peak);
+			_silence_cycle_advance = shift ? shift : 512;
+		}
 	}
 
 	input_maxbuf = 0;
@@ -1914,6 +2002,9 @@ AUPlugin::parameter_is_output (uint32_t param) const
 void
 AUPlugin::add_state (XMLNode* root) const
 {
+	if (_silence_cycle_peak < 512) {
+		root->set_property ("silence-cycle-peak", static_cast<uint32_t> (_silence_cycle_peak));
+	}
 	LocaleGuard lg;
 	CFDataRef xmlData;
 	CFPropertyListRef propertyList;
@@ -1963,6 +2054,10 @@ AUPlugin::set_state(const XMLNode& node, int version)
 	if (node.children().empty()) {
 		return -1;
 	}
+
+	uint32_t peak;
+	_silence_cycle_peak = node.get_property ("silence-cycle-peak", peak) && peak < 512 ? peak : UINT16_MAX;
+	_silence_cycle_advance = 0;
 
 	XMLNode* top = node.children().front();
 	XMLNode* copy = new XMLNode (*top);

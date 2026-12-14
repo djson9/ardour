@@ -165,14 +165,21 @@ class LIBARDOUR_API AUPlugin : public ARDOUR::Plugin
 	std::shared_ptr<CAComponent> comp;
 	std::shared_ptr<CAAudioUnit> unit;
 
+	bool input_is_silent_stereo (BufferSet&, ChanMapping const&) const;
+	bool advance_silence_cycle (BufferSet&);
+
 	bool initialized;
 	bool process_offline;
+	/* UINT16_MAX disables the optional 512-sample alignment. */
+	uint16_t _silence_cycle_peak = UINT16_MAX;
 	int32_t input_channels;
 	int32_t output_channels;
 	std::vector<std::pair<int,int> > io_configs;
 	samplecnt_t _last_nframes;
 	mutable std::atomic<unsigned int> _current_latency;
 	bool _requires_fixed_size_buffers;
+	/* Zero measures, 1..512 schedules the next quiet block, UINT16_MAX is done. */
+	uint16_t _silence_cycle_advance = 0;
 	AudioBufferList* buffers;
 	bool _has_midi_input;
 	bool _has_midi_output;
