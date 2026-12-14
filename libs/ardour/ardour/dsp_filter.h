@@ -633,6 +633,7 @@ namespace ARDOUR { namespace DSP {
 		void release (double share, double fast, double slow);
 		void output (double maximum, double dry, double wet, bool clip, double knee, double width);
 		void process (float* left, float* right, float* out_l, float* out_r, uint32_t frames);
+		void process_diodes (float* left, float* right, float* out_l, float* out_r, uint32_t frames);
 
 	private:
 		static double charge (double left, double right, double state, double fast);
@@ -643,7 +644,7 @@ namespace ARDOUR { namespace DSP {
 		double _maximum, _dry, _wet, _knee, _width;
 		bool _clip;
 		double _dc_l, _dc_r, _low_l, _low_r, _previous_l, _previous_r;
-		double _fast, _slow, _last, _older, _third, _current;
+		double _fast, _slow, _last, _older, _third, _fourth, _current;
 	};
 
 	/** Mono soft clipper with two optional 2x allpass stages. One instance

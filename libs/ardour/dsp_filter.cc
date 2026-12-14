@@ -1582,7 +1582,7 @@ void
 FeedbackCompressor::reset ()
 {
 	_dc_l = _dc_r = _low_l = _low_r = _previous_l = _previous_r = 0.;
-	_fast = _slow = _last = _older = _third = _current = 0.;
+	_fast = _slow = _last = _older = _third = _fourth = _current = 0.;
 }
 
 void
@@ -1755,6 +1755,159 @@ FeedbackCompressor::process (float* left, float* right, float* out_l, float* out
 		const double red = total + .000528002650825 * total * total + .00013384303612625 * _fast
 		                 + 2.7821769052847e-06 * _fast * _fast - 4.6604593416981e-05 * _slow * _slow;
 		const double gain = _dry + _wet * std::exp (-std::min (_maximum, std::max (0., red)));
+		out_l[k] = static_cast<float> (_clip ? clip (x * gain) : x * gain);
+		out_r[k] = static_cast<float> (_clip ? clip (y * gain) : y * gain);
+	}
+}
+
+namespace {
+
+/* Measured stereo feedback detector. The master script carries the same
+ * arithmetic for hosts without process_diodes(). The earlier process()
+ * entry point keeps the transfer saved in existing sessions. */
+static inline double
+diode_limit (double value, double low, double high)
+{
+	return std::max (low, std::min (high, value));
+}
+
+static inline double
+diode_voltage (double input, double state, double fast)
+{
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+	/* A signed correction accounts for the two different polarities.
+	 * Bound the polynomial when a threshold edit drives it past the
+	 * calibration levels. */
+	const double sign = input < 0. ? -1. : 1.;
+	const double v = diode_limit (std::abs (input) - .00678 * input - .34623 - .1772 * state, -.16, .7);
+	const double dz = state - .45;
+	const double memory = dz * dz * (3.365816592932173e-06 * dz - 2.940150416605161e-06 * fast - 2.16031707871564e-07 * sign * dz)
+	                    + v * (fast * (-2.481631326595726e-05 - 1.166612753358488e-06 * sign) + v * (0.0001857615030744151 * fast + 0.0001325980406218008 * state * state));
+	const double common = memory - 9.853192318343542e-07 - 7.476240762320675e-05 * state + 6.057974678189784e-06 * fast - 4.438268831637117e-05 * state * state
+	                    + v * (0.07423479302950708 + state * (-0.000462709901520677 + state * 5.023596656813308e-05)
+	                         + v * (-0.001127965985486615 + state * 0.0004643091709380791 + v * (1.297925981744599e-05 + v * 0.0003583474174882511)));
+	const double odd = -1.300073071813618e-06 + state * (2.947858320652944e-06 + state * -1.86140647891532e-06)
+	                 + v * (1.294481817937897e-05 + state * (-4.965632621942795e-05 + state * 4.990602030377224e-05)
+	                      + v * (7.519292737831465e-05 + state * 6.717973889708878e-05 + v * -0.0005212689863152127));
+	return common + sign * odd;
+}
+
+static inline double
+diode_current (double voltage, double width)
+{
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+	if (voltage >= width) {
+		return voltage;
+	}
+	const double q = voltage / width - 1.;
+	if (q < -16.) {
+		return 0.;
+	}
+	return width * std::exp (q * (1. + q * (-0.009336929744259481 - 0.001099786286676928 * q)));
+}
+
+static double
+diode_pair (double a, double b, double state, double fast)
+{
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+	const double left = diode_voltage (a, state, fast);
+	const double right = diode_voltage (b, state, fast);
+	const double high = std::max (left, right);
+	const double low = std::min (left, right);
+	const double strong = left >= right ? a : b;
+	const double weak = left >= right ? b : a;
+	const double sign = strong < 0. ? -1. : 1.;
+	const double gate = -0.004173156452999999 - 1.3374555e-05 * state + 6.494458e-06 * state * state
+	                  + sign * (-2.4495e-07 + state * (3.831990999999999e-06 - 3.52004e-06 * state)) - 1.2286e-07 * fast;
+	if (high < gate) {
+		return 0.;
+	}
+
+	/* The quieter channel can affect the charge even when it supplies
+	 * almost no forward current. */
+	const double x = std::abs (weak) - 0.006498126888978053 * weak;
+	const double gap = std::max (0., 0.2301818794479317 - x);
+	const double bias = gap * gap / (0.06739949159824542 + gap)
+	                  * (1.015179629177136 + 0.0511242717782507 * gap + 0.2175126541968134 * gap * gap + 0.6253391554400036 * gap * gap * gap
+	                     + 0.02496019690034112 * state - 0.3121606403963423 * state * gap);
+	const double axis = diode_limit (x - .24, -.24, .24);
+	const double reverse = 0.2825483961481238 + 0.1723049099372637 * state - x - bias - 0.007768195400706758 * state * state
+	                     + 0.0007833579589150536 * gap / (0.06739949159824542 + gap) + 0.05930360252494501 * axis * axis + 0.04803094540124613 * axis * state;
+	const double loss = 1.e-6 * (32.02454376969939 + 2.514510782085233 * state) * std::max (0., reverse);
+
+	/* Solve for both forward currents using the same previous pair
+	 * at every iteration. Neither channel gets priority. */
+	const double zero = 4.136013846120528e-06 + 6.188026898619929e-06 * state;
+	const double width = 0.0006352888409675958 - 7.572768879604579e-07 * state;
+	const double link = 0.03146477313216456 - 0.0006677515291608042 * state;
+	double l = diode_current (high + zero, width);
+	double r = diode_current (low + zero, width);
+	for (int j = 0; j < 4; ++j) {
+		const double next_l = diode_current (high + zero - link * r, width);
+		r = diode_current (low + zero - link * l, width);
+		l = next_l;
+	}
+
+	const double total = l + r;
+	const double shared = total > 0. ? l * r / total : 0.;
+	const double parity = strong * weak < 0. ? -1. : 1.;
+	const double balance = total * (-0.0003306112034499031 * axis + 0.0005132851501711916 * axis * state - 0.0007482040064613789 * axis * axis
+	                               - 5.353352536802835e-05 * weak - 3.126472980845276e-05 * std::abs (weak) * parity)
+	                     + shared * (0.0008390214774338296 - 0.002176898565322204 * state + 0.03246729573714744 * total - 0.0001121915261651147 * parity)
+	                     + total / (total + .0004) * (-1.602469094118046e-06 + 1.431763890350914e-06 * state);
+	return total + balance - 6.516805034057806e-07 + 3.69995193948958e-08 * state - loss;
+}
+} // namespace
+
+void
+FeedbackCompressor::process_diodes (float* left, float* right, float* out_l, float* out_r, uint32_t frames)
+{
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+	for (uint32_t k = 0; k < frames; ++k) {
+		const double x = left[k];
+		const double y = right[k];
+		/* The control voltage and the sidechain gain respond to an
+		 * attack at different rates. */
+		const double red = _fast + _slow;
+		const double voltage = red + 0.5963018637856266 * _last + 0.1263174845621268 * _older + 0.00140972261739281 * _third - 0.01081247513183907 * _fourth;
+		const double state = diode_limit (_feedback * voltage, -.15, 2.);
+		const double drive = 0.9998537965692897 * red + 0.006236531013474154 * _last - 0.003307260397966995 * _older + 3.479862755856713e-05 * _third
+		                   + 0.004359867167522354 * _fourth - 6.677856710063195e-05 * _fast - 0.0002150264213888665 * red * red;
+		const double sc = std::exp (-diode_limit (_feedback * drive, -.15, 2.));
+
+		double u = x - _dc_l;
+		double v = y - _dc_r;
+		_dc_l += _hp_in * u;
+		_dc_r += _hp_in * v;
+		u *= sc;
+		v *= sc;
+		_low_l += _hp_out * (u - _low_l);
+		_low_r += _hp_out * (v - _low_r);
+		const double a = diode_limit ((u - _low_l) * _normalize, -8., 8.);
+		const double b = diode_limit ((v - _low_r) * _normalize, -8., 8.);
+		double excitation = 0.;
+		if (_response > 0. && std::max (std::abs (a), std::abs (b)) > .14) {
+			excitation = _response * diode_pair (a, b, state, _fast);
+		}
+
+		_current = _scale * (excitation + (1. + _second) * _last + _second * _older) + _pole * _current;
+		_fourth = _third;
+		_third = _older;
+		_older = _last;
+		_last = excitation;
+		/* The measured release can cross zero briefly at the knee. */
+		_fast = diode_limit (_fast * _release + (1. - _share) * _current, -.025, 12.);
+		_slow = diode_limit (_slow * _sustain + _share * _current, -.025, 12.);
+		const double amount = diode_limit (_fast + _slow, -std::min (.00005, _maximum), _maximum);
+		const double gain = _dry + _wet * std::exp (-amount);
 		out_l[k] = static_cast<float> (_clip ? clip (x * gain) : x * gain);
 		out_r[k] = static_cast<float> (_clip ? clip (y * gain) : y * gain);
 	}
